@@ -11,6 +11,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # Bounds a hang. A build that takes this long is stuck, not slow.
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write
@@ -44,6 +46,6 @@ jobs:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
           COOLIFY_UUID: ${{ secrets.COOLIFY_RIZQ_UUID }}
         run: |
-          curl -fsS -X GET \
+          curl -fsS -X POST \
             -H "Authorization: Bearer $COOLIFY_TOKEN" \
             "https://coolify.barada.dev/api/v1/deploy?uuid=$COOLIFY_UUID&force=false"
