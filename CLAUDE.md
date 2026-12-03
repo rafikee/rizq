@@ -27,9 +27,10 @@ Known limits, all deliberate, none fixed yet:
 - **Strategies see adjusted bars only.** A $-price floor needs raw prices, which `MarketView` does not carry yet.
 - **The Alpaca fetch is right only for companies listed today.** A dead company whose ticker was reassigned cannot be fetched this way.
 - **No partial exits, no settlement lag, no margin** in the engine. Dividends are stored but not applied.
-- Spec §19 lists the open questions, including the entry-day stop ambiguity.
+- **Entry-day stops are a daily-bar guess** (pessimistic by default). Resolving them with Alpaca minute bars is the first task of Phase 3; spec §17 has the plan and the measurement behind it.
+- Spec §19 lists the remaining open questions.
 
-**`~/dev/trade-researcher` overlaps with Phase 2.** It already has a survivorship-free symbol list from Databento (`data/built/itch_daily.parquet`, `securities.parquet`), Alpaca raw bars and corporate actions for it under `data/raw/alpaca/`, and working code for ticker reuse. Read its `docs/CHARTER.md` data section before writing any Phase 2 code, and read its downloaded data instead of buying or fetching it again. It is another agent's active project: read from it, never write to it. Its simulator is not a drop-in for this one (90-day maximum hold and fixed 10% positions are hard rules there). **Databento costs money per request; ask before any Databento call.**
+**`~/dev/trade-researcher` overlaps with Phase 2.** It already has a survivorship-free symbol list from Databento (`data/built/itch_daily.parquet`, `securities.parquet`), Alpaca raw bars and corporate actions for it under `data/raw/alpaca/`, and working code for ticker reuse. Read its `docs/CHARTER.md` data section before writing any Phase 2 code, and read its downloaded data instead of buying or fetching it again. It is another agent's active project: read from it, never write to it. The two simulators stay separate by decision (90-day maximum hold and fixed 10% positions are hard rules there). **Databento costs money per request; ask before any Databento call.**
 
 Keys: `.env` uses the Alpaca paper pair and Databento key from `~/.config/trade-researcher/env` (switched 2026-12-02; the previous `.env` is at `~/.config/rizq/env.pre-20261202`). Config load refuses an Alpaca key that does not start with `PK`.
 

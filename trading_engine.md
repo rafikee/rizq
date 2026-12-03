@@ -690,6 +690,17 @@ explicitly relaxed (well beyond Phase 12).
   fitted to them.
 
 **Phase 3 — Risk model.** *(was Phase 4)*
+- First task: resolve entry-day stops with minute bars. When a buy-stop
+  triggers intraday on a day whose low is at or below the new stop and
+  whose close is above it, fetch that ticker's 1-minute bars for that one
+  day (Alpaca SIP, free on the same keys), walk them to see whether the
+  low came before or after the trigger, and cache the result. Keep the
+  daily-bar rule (`ambiguous_entry_day_stop`) as the fallback when minute
+  data is missing, and keep counting those cases. Measured 2026-12-02 on
+  the Donchian reference run: 6 of 118 trades were ambiguous, and the two
+  readings moved expectancy from 0.68R to 0.81R, so this is not noise.
+  It comes first because stop rules are chosen in this phase and the
+  ambiguity grows as stops tighten.
 - Initial stop placement (structural / N-ATR / pct backstop) as pure
   functions.
 - Position sizing (% account risk per trade) — the engine already
@@ -818,25 +829,21 @@ honest while still being small enough to iterate fast on.
 - Rebalancing and cash-management policy during extended uptrends.
 - Intraday data strategy (when and for what purpose).
 - Treatment of earnings holds vs. earnings-proximity exits.
-- Entry-day stops on trigger entries. When a buy-stop triggers intraday
-  on a day whose low is at or below the new stop but whose close is above
-  it, a daily bar cannot say which came first. The engine takes the
-  pessimistic reading by default (stopped out that day), flags the trade
-  and counts it; `ambiguous_entry_day_stop="carry"` gives the other
-  reading. On wide-range breakout days the pessimistic reading throws
-  away real winners, so the gap between the two modes is worth measuring
-  before trusting either. Resolving it properly needs intraday bars for
-  those stock-days (ties to the intraday question above).
+- Entry-day stops on trigger entries: decided 2026-12-02. Pessimistic
+  daily-bar default now, minute-bar resolution as the first task of
+  Phase 3 (see §17).
 - Dividend adjustment. Prices are split-adjusted only. Fine for growth
   names; it understates returns for dividend payers and for SPY as an RS
   benchmark.
 - How rizq and `trade-researcher` share work. That project (started
   2026-12-02) has a survivorship-free universe from Databento, Alpaca raw
   bars for it, and a simulator with settlement and a cost model. Phase 2
-  should read its downloaded data rather than fetch it again. Whether
-  the two simulators stay separate is undecided: trade-researcher's has
-  a 90-day maximum hold and fixed 10% positions as hard rules, which
-  conflict with letting winners run and with risk-based sizing here.
+  should read its downloaded data rather than fetch it again. Decided
+  2026-12-02: the two simulators stay separate, because
+  trade-researcher's has a 90-day maximum hold and fixed 10% positions
+  as hard rules, which conflict with letting winners run and with
+  risk-based sizing here. rizq reads that project's data and never
+  writes to it.
 - Cash model in the backtest. The engine spends cash the moment a sale
   fills (no settlement lag) and never borrows. Decide whether to model a
   margin account's buying power or T+1 settlement.
