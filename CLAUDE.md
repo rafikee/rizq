@@ -12,25 +12,29 @@ Section 19 ("Open Questions") lists decisions explicitly deferred. When work tou
 
 ## Where things stand (2026-12-02) — start here
 
-Phase 1 is done and was reworked after a review. **Next is Phase 2, universe expansion** (spec §17, reordered that day: universe → risk model → trend template → base patterns).
+Phases 1 and 2 are done. **Next is Phase 3, the risk model**, whose first task is resolving entry-day stops with minute bars (spec §17; build order is universe → risk model → trend template → base patterns).
 
 What exists and is trusted:
 
 - **Data**: `rizq ingest bars` pulls raw SIP daily bars, splits and dividends from Alpaca into `data/curated/` (gitignored; merges, never overwrites). `get_bars(adjusted=True)` applies splits at query time and raises if corporate actions were never ingested. `src/rizq/data/alpaca_source.py` explains how a ticker is tied to one company.
 - **Engine**: `src/rizq/backtest/engine.py`. A `Strategy` (`protocol.py`) is called once per session after the close with every ticker's bars and its open positions, and returns intents (`schemas.py`: `EnterLong` as market-on-open / buy-stop / limit, `ExitLong`, `SetStop`). The fill rules are in the engine's module docstring; each has a hand-computed test in `tests/test_engine_orders.py`. The old per-ticker `SignalFunction` still runs through `PerTickerStrategy`.
+- **Universe**: `rizq ingest universe` snapshots trade-researcher's built panel into `data/curated/universe/` (9,236 symbols from 2018, dead companies included, with the source file's hash in `manifest.json`). `rizq universe report` prints coverage and what was counted. `src/rizq/data/panel.py` is the sessions x symbols store, `src/rizq/funnel/universe.py` the point-in-time filter, and the docstring of `src/rizq/data/universe_import.py` is the statement of remaining bias. `rizq backtest <signal> --universe` runs on it in seconds.
+- **Strategies read arrays.** `MarketView` carries sessions x symbols arrays cut off at today, plus `raw_close` and today's universe row. `market.bars[ticker]` still works for a handful of names and is too slow to loop over thousands.
 - **Golden backtests**: `tests/golden/`, regenerate commands in `tests/test_golden_backtest.py`. They need local data and skip without it. The rewritten engine reproduced the pre-rewrite SMA fixture to the cent on the old bars, so the fixture change on 2026-12-02 is the data change alone.
 - `backtest-auditor` and `execution-safety-reviewer` reviewed the above; their findings were applied.
 
 Known limits, all deliberate, none fixed yet:
 
-- **One DataFrame per ticker.** Fine for 8 names, too slow for thousands. Phase 2 needs dates × symbols arrays.
-- **Strategies see adjusted bars only.** A $-price floor needs raw prices, which `MarketView` does not carry yet.
+- **Nothing has been run on the broad universe after 2023.** Keep it that way until a holdout policy is decided (spec §19). The CLI refuses `--end` from 2024 on without `--include-holdout`; don't pass it unasked.
+- **Prices carry future splits.** Anything in dollars or shares (a price floor, a tick, a share-volume rule) must go through `raw_close`; the engine already sizes orders at the day's real price. Anything cross-sectional (breadth, RS rank) must be computed over `market.eligible`, because the panel's columns were chosen with hindsight.
+- **The universe is a snapshot, not a feed.** rizq cannot refresh it; it re-imports whatever trade-researcher last built. Some companies bought mid-year are missing their final partial year in that source (ULTI is missing January-May 2019).
+- **The universe filter's thresholds are placeholders** ($5, $6M a day, 60 sessions) until the operator sets them. The liquidity floor cannot go below $5M on this snapshot.
 - **The Alpaca fetch is right only for companies listed today.** A dead company whose ticker was reassigned cannot be fetched this way.
 - **No partial exits, no settlement lag, no margin** in the engine. Dividends are stored but not applied.
 - **Entry-day stops are a daily-bar guess** (pessimistic by default). Resolving them with Alpaca minute bars is the first task of Phase 3; spec §17 has the plan and the measurement behind it.
 - Spec §19 lists the remaining open questions.
 
-**`~/dev/trade-researcher` overlaps with Phase 2.** It already has a survivorship-free symbol list from Databento (`data/built/itch_daily.parquet`, `securities.parquet`), Alpaca raw bars and corporate actions for it under `data/raw/alpaca/`, and working code for ticker reuse. Read its `docs/CHARTER.md` data section before writing any Phase 2 code, and read its downloaded data instead of buying or fetching it again. It is another agent's active project: read from it, never write to it. The two simulators stay separate by decision (90-day maximum hold and fixed 10% positions are hard rules there). **Databento costs money per request; ask before any Databento call.**
+**`~/dev/trade-researcher` is where the universe comes from.** It has the survivorship-free symbol list from Databento (`data/built/itch_daily.parquet`, `securities.parquet`), Alpaca raw bars and corporate actions under `data/raw/alpaca/`, and the builder that follows ticker changes (`data/built/panel_full.npz`, which rizq imports). Its `docs/CHARTER.md` data section explains the sources. It is another agent's active project: read from it, never write to it. The two simulators stay separate by decision (90-day maximum hold and fixed 10% positions are hard rules there). **Databento costs money per request; ask before any Databento call.**
 
 Keys: `.env` uses the Alpaca paper pair and Databento key from `~/.config/trade-researcher/env` (switched 2026-12-02; the previous `.env` is at `~/.config/rizq/env.pre-20261202`). Config load refuses an Alpaca key that does not start with `PK`.
 

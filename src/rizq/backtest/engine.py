@@ -28,8 +28,19 @@ Daily-bar rules:
   - orders are sized when placed and fill in the order the strategy returned them,
     so when cash runs short the strategy's ordering decides who gets it
 
-Prices are whatever the bars loader returns. The CLI passes split-adjusted bars, so
-share counts and price levels are in today's share units throughout.
+  - orders are sized in whole shares *as they were that day*. Prices are adjusted
+    with splits that had not happened yet, so the reference price is converted back
+    to the day's real price before rounding down, and the position is then carried in
+    adjusted share units (which need not be whole). Sizing on adjusted prices would
+    shut out every stock that later reverse-split, since one "share" of it costs
+    thousands of dollars in today's units
+  - with a universe, an entry in a symbol outside it at that close is refused and
+    counted. Holdings are never force-sold for leaving the universe
+
+Prices are the panel's: split-adjusted, so share counts and price levels are in
+today's share units throughout. The engine reads sessions x symbols arrays and does
+per-session work only for open positions, resting orders and returned intents, so its
+cost does not grow with the number of symbols; the strategy's does.
 """
 
 from __future__ import annotations
@@ -43,6 +54,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 import structlog
+from numpy.typing import NDArray
 
 from rizq.backtest.protocol import MarketView, PerTickerStrategy, SignalFunction, Strategy
 from rizq.backtest.schemas import (
@@ -55,6 +67,7 @@ from rizq.backtest.schemas import (
     SetStop,
     Trade,
 )
+from rizq.data.panel import Panel
 
 log = structlog.get_logger(__name__)
 
@@ -70,47 +83,11 @@ DELISTED_FLAG = "closed at last close after bars stopped"
 
 
 @dataclass
-class _Series:
-    """One ticker's bars as arrays, with a cursor at the last row on or before today."""
-
-    df: pd.DataFrame
-    dates: list[date]
-    open: np.ndarray
-    high: np.ndarray
-    low: np.ndarray
-    close: np.ndarray
-    ptr: int = -1
-
-    @classmethod
-    def from_frame(cls, df: pd.DataFrame) -> _Series:
-        df = df.reset_index(drop=True)
-        dates = [pd.Timestamp(ts).date() for ts in df["session_date"]]
-        if dates != sorted(set(dates)):
-            raise ValueError("bars must be sorted by session_date with no duplicate sessions")
-        return cls(
-            df=df,
-            dates=dates,
-            open=df["open"].to_numpy(float),
-            high=df["high"].to_numpy(float),
-            low=df["low"].to_numpy(float),
-            close=df["close"].to_numpy(float),
-        )
-
-    def advance(self, current: date) -> bool:
-        """Move the cursor to `current`. True if the ticker has a bar on `current`."""
-        while self.ptr + 1 < len(self.dates) and self.dates[self.ptr + 1] <= current:
-            self.ptr += 1
-        return self.ptr >= 0 and self.dates[self.ptr] == current
-
-    def through_today(self) -> pd.DataFrame:
-        return self.df.iloc[: self.ptr + 1]
-
-
-@dataclass
 class _Position:
     trade_id: str
     ticker: str
-    qty: int
+    col: int
+    qty: float
     entry_date: date
     entry_price: float
     initial_stop: float | None
@@ -143,7 +120,7 @@ class _Position:
 class _Order:
     trade_id: str
     intent: EnterLong
-    qty: int
+    qty: float
     sessions_left: int
 
 
@@ -184,14 +161,38 @@ def run_backtest(
     cfg: BacktestConfig,
     signal_name: str | None = None,
 ) -> BacktestResult:
-    """Run `signal` over `sessions`. Accepts a `Strategy` or a per-ticker `SignalFunction`."""
+    """Run `signal` over per-ticker frames from `bars_loader`. For a handful of tickers;
+    `run_panel_backtest` is the same engine on a prebuilt panel."""
     if not sessions:
         raise ValueError("sessions list is empty")
+    panel = Panel.from_bars({t: bars_loader(t) for t in tickers}, extra_dates=sessions)
+    return run_panel_backtest(signal, panel, sessions, cfg, signal_name=signal_name)
+
+
+def run_panel_backtest(
+    signal: SignalFunction | Strategy,
+    panel: Panel,
+    sessions: list[date],
+    cfg: BacktestConfig,
+    universe: NDArray[np.bool_] | None = None,
+    signal_name: str | None = None,
+) -> BacktestResult:
+    """Run `signal` over `sessions`. Accepts a `Strategy` or a per-ticker `SignalFunction`.
+
+    `universe` is a sessions x symbols mask aligned to `panel` (see `rizq.funnel.universe`).
+    """
+    if not sessions:
+        raise ValueError("sessions list is empty")
+    unknown = [d for d in sessions if d not in panel.row]
+    if unknown:
+        raise ValueError(f"{len(unknown)} session(s) are not in the panel, first {unknown[0]}")
+    if universe is not None and universe.shape != panel.close.shape:
+        raise ValueError("universe mask does not match the panel's shape")
 
     strategy: Strategy = signal if isinstance(signal, Strategy) else PerTickerStrategy(signal)
     name = signal_name or strategy.name
-    tickers = sorted(tickers)
-    series = {t: _Series.from_frame(bars_loader(t)) for t in tickers}
+    column = panel.column
+    has_bar_all = panel.has_bar
     slip = cfg.slippage_bps / 10_000.0
 
     cash = cfg.initial_capital
@@ -229,12 +230,12 @@ def run_backtest(
         )
 
     for current in sessions:
-        has_bar = {t: s.advance(current) for t, s in series.items()}
+        t = panel.row[current]
+        has_bar = has_bar_all[t]
 
         # 1. Exits on positions carried into today.
         for pos in list(positions.values()):
-            s = series[pos.ticker]
-            if not has_bar[pos.ticker]:
+            if not has_bar[pos.col]:
                 pos.missing += 1
                 if pos.missing >= cfg.missing_sessions_to_close:
                     diag["positions_closed_delisted"] += 1
@@ -243,7 +244,7 @@ def run_backtest(
                 continue
             pos.missing = 0
             pos.bars_held += 1
-            open_, low = float(s.open[s.ptr]), float(s.low[s.ptr])
+            open_, low = float(panel.open[t, pos.col]), float(panel.low[t, pos.col])
             if pos.pending_exit is not None:
                 ex = pos.pending_exit
                 reason = ex.reasons[0] if ex.reasons else "exit_long"
@@ -257,10 +258,10 @@ def run_backtest(
         still_resting: list[_Order] = []
         for o in orders:
             it = o.intent
-            s = series[it.ticker]
+            j = column[it.ticker]
             if it.ticker in positions:
                 continue
-            if not has_bar[it.ticker]:
+            if not has_bar[j]:
                 if it.order_type == "market_on_open":
                     diag["orders_dropped_no_bar"] += 1
                     log.warning("order_dropped_no_bar", ticker=it.ticker, date=current.isoformat())
@@ -268,7 +269,7 @@ def run_backtest(
                 fill = None
             else:
                 open_, high, low, close = (
-                    float(a[s.ptr]) for a in (s.open, s.high, s.low, s.close)
+                    float(a[t, j]) for a in (panel.open, panel.high, panel.low, panel.close)
                 )
                 fill = _entry_fill(o, open_, high, low)
 
@@ -289,12 +290,13 @@ def run_backtest(
             cost = price * o.qty
             if cost > cash:
                 diag["buys_skipped_insufficient_cash"] += 1
-                log.info("buy_skipped_insufficient_cash", ticker=it.ticker, cost=cost, cash=cash)
+                log.debug("buy_skipped_insufficient_cash", ticker=it.ticker, cost=cost, cash=cash)
                 continue
             cash -= cost
             pos = _Position(
                 trade_id=o.trade_id,
                 ticker=it.ticker,
+                col=j,
                 qty=o.qty,
                 entry_date=current,
                 entry_price=price,
@@ -320,24 +322,20 @@ def run_backtest(
 
         # 3. After the close: mark, then let the strategy see today.
         for pos in positions.values():
-            if has_bar[pos.ticker]:
-                s = series[pos.ticker]
-                pos.last_close = float(s.close[s.ptr])
+            if has_bar[pos.col]:
+                pos.last_close = float(panel.close[t, pos.col])
                 pos.highest_close = max(pos.highest_close, pos.last_close)
-                pos.highest_high = max(pos.highest_high, float(s.high[s.ptr]))
+                pos.highest_high = max(pos.highest_high, float(panel.high[t, pos.col]))
         equity = cash + sum(p.qty * p.last_close for p in positions.values())
         equity_curve.append(EquityPoint(date=current, equity=equity, invested=bool(positions)))
 
-        market = MarketView(
-            asof=current,
-            bars={t: s.through_today() for t, s in series.items() if s.ptr >= 0},
-            traded_today=frozenset(t for t, yes in has_bar.items() if yes),
-        )
-        intents = strategy.on_close(market, {t: p.view() for t, p in positions.items()})
+        eligible = None if universe is None else universe[t]
+        market = MarketView.at(panel, t, eligible)
+        intents = strategy.on_close(market, {k: p.view() for k, p in positions.items()})
         resting = {o.intent.ticker for o in orders}
 
         for intent in intents:
-            if intent.ticker not in series:
+            if intent.ticker not in column:
                 raise ValueError(f"{name} returned an intent for unknown ticker {intent.ticker!r}")
             held = positions.get(intent.ticker)
             if isinstance(intent, SetStop):
@@ -353,20 +351,25 @@ def run_backtest(
             elif isinstance(intent, EnterLong):
                 if held is not None or intent.ticker in resting:
                     continue
-                if not has_bar[intent.ticker]:
+                j = column[intent.ticker]
+                if not has_bar[j]:
                     diag["entries_skipped_no_bar_today"] += 1
                     continue
-                s = series[intent.ticker]
+                if eligible is not None and not eligible[j]:
+                    diag["entries_skipped_not_in_universe"] += 1
+                    continue
                 # Size on the worst price the order can fill at: the cap of a stop-limit,
                 # else the trigger, else today's close for a market-on-open.
-                ref = intent.max_price or intent.trigger_price or float(s.close[s.ptr])
-                qty = _size(equity, ref, intent.stop_price, cfg)
+                ref = intent.max_price or intent.trigger_price or float(panel.close[t, j])
+                qty = _size(equity, ref, intent.stop_price, cfg, _adjustment(panel, t, j))
                 if qty is None:
                     diag["entries_skipped_bad_stop"] += 1
                     continue
-                if qty < 1:
+                if qty <= 0:
                     diag["entries_skipped_qty_zero"] += 1
-                    log.info("enter_skipped_qty_zero", ticker=intent.ticker, equity=equity, ref=ref)
+                    log.debug(
+                        "enter_skipped_qty_zero", ticker=intent.ticker, equity=equity, ref=ref
+                    )
                     continue
                 orders.append(
                     _Order(
@@ -405,7 +408,7 @@ def run_backtest(
         signal_name=name,
         start=sessions[0],
         end=sessions[-1],
-        tickers=list(tickers),
+        tickers=list(panel.symbols),
         config=cfg,
         equity_curve=equity_curve,
         trades=trades,
@@ -414,14 +417,30 @@ def run_backtest(
     )
 
 
-def _size(equity: float, ref: float, stop: float | None, cfg: BacktestConfig) -> int | None:
-    """Shares to buy at reference price `ref`. None when the stop is not below `ref`."""
+def _adjustment(panel: Panel, t: int, j: int) -> float:
+    """Adjusted price per real price for symbol `j` on session `t`. 1.0 when the panel
+    has no raw prices, which leaves sizing in adjusted units."""
+    if panel.raw_close is None:
+        return 1.0
+    raw, adj = float(panel.raw_close[t, j]), float(panel.close[t, j])
+    return adj / raw if raw > 0 and math.isfinite(raw) and math.isfinite(adj) else 1.0
+
+
+def _size(
+    equity: float, ref: float, stop: float | None, cfg: BacktestConfig, adjustment: float = 1.0
+) -> float | None:
+    """Shares to buy at reference price `ref`, in adjusted share units. None when the
+    stop is not below `ref`.
+
+    The count is rounded down to whole shares at the day's real price (`ref /
+    adjustment`), then converted back.
+    """
     if stop is not None and stop >= ref:
         return None
     qty = cfg.position_pct * equity / ref
     if cfg.risk_per_trade_pct is not None and stop is not None:
         qty = min(qty, cfg.risk_per_trade_pct * equity / (ref - stop))
-    return math.floor(qty)
+    return math.floor(qty * adjustment) / adjustment
 
 
 def _compute_metrics(

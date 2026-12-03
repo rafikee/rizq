@@ -674,17 +674,40 @@ explicitly relaxed (well beyond Phase 12).
 - Two golden backtests: a 50/200 MA cross (market-on-open, signal exits)
   and a Donchian breakout (buy-stops, risk sizing, trailing stops).
 
-**Phase 2 — Universe expansion.** *(was Phase 5)*
-- Widen beyond the hand-picked list to a survivorship-free universe of
-  US common stocks and plain ETFs. Document the remaining bias
-  explicitly.
-- Universe filter as a pure function: liquidity (20-day average dollar
-  volume) and price floor on *raw* prices, security type, minimum
-  listing age.
-- Data access and engine made fast enough for thousands of tickers
-  (dates x symbols arrays rather than one DataFrame per ticker).
-- Ticker reuse and symbols Alpaca cannot price are counted and reported,
-  never silently dropped.
+**Phase 2 — Universe expansion.** *(was Phase 5; built 2026-12-02)*
+- The universe is a snapshot of the panel `trade-researcher` built:
+  Databento's Nasdaq ITCH feed names every symbol that traded each day
+  from 2018-05, Alpaca SIP prices them, and its builder follows companies
+  through ticker changes. `rizq ingest universe` copies it into the
+  curated zone as sessions x symbols arrays (9,236 symbols, 2018-01-02 on)
+  and records the source file's hash. Backtests read the snapshot only.
+- Universe filter as a pure function (`rizq.funnel.universe`): 20-day
+  average dollar volume, price floor on *raw* prices, security type,
+  minimum listing age. Row t uses data through session t only. The engine
+  refuses entries outside it and counts them.
+- Orders are sized in whole shares at the day's real price. Prices are
+  adjusted with later splits too, and sizing on those shut out every
+  stock that later reverse-split (335 of 339 zero-share skips in the
+  first broad run), which flattered the result.
+- Bars with zero volume are dropped at import (172,221 of them): Alpaca
+  pads dead companies with flat untraded bars to the end of the year.
+- The engine and `MarketView` run on the arrays. Per-session engine work
+  is only for open positions, resting orders and returned intents, so a
+  five-year run over the whole panel takes seconds. The per-ticker path
+  for the hand-picked list builds a small panel and runs the same loop.
+- `rizq universe report` prints what is in the snapshot and what was
+  counted rather than dropped: symbols Alpaca could not price, reused and
+  renamed tickers, repairs made by the source builder.
+- Remaining bias, stated in full in `rizq/data/universe_import.py`:
+  ETFs are survivors only (kept for reference, out of the default
+  universe); January-April 2018 is survivors only; a symbol is in the
+  file only if its dollar volume ever reached $5M, so the point-in-time
+  floor cannot go below that; some companies bought mid-year are missing
+  their final partial year (52 stock histories end on a year's final
+  session); dividends and spin-offs are not applied.
+- Not done: rizq has no nightly refresh of the broad universe of its own
+  (needed by Phase 8), and the filter's default thresholds ($5, $6M, 60
+  sessions) are placeholders until the operator sets them.
 - This comes before any strategy rule because RS rank cannot be computed
   on eight names, and a pattern detector tuned by eye on eight names is
   fitted to them.
@@ -844,6 +867,13 @@ honest while still being small enough to iterate fast on.
   as hard rules, which conflict with letting winners run and with
   risk-based sizing here. rizq reads that project's data and never
   writes to it.
+- Holdout policy for strategy work. Nothing has been run on the broad
+  universe after 2023 yet, and the CLI refuses to without
+  `--include-holdout`. Decide before Phase 4 which years rules may be
+  developed on and which are looked at once, and whether to import the
+  source's 2023-cutoff panel instead of the full one.
+- Universe thresholds. The price floor, liquidity floor and listing age
+  in `UniverseRules` are placeholder defaults.
 - Cash model in the backtest. The engine spends cash the moment a sale
   fills (no settlement lag) and never borrows. Decide whether to model a
   margin account's buying power or T+1 settlement.

@@ -86,7 +86,7 @@ class PositionView(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     ticker: str
-    qty: int
+    qty: float
     entry_date: date
     entry_price: float
     initial_stop: float | None
@@ -102,6 +102,9 @@ class Trade(BaseModel):
 
     An open trade has `status="open"`, no `exit_date`, and `exit_price`/`pnl`/`pnl_pct`
     marked at the last close. Closed-trade statistics exclude open trades.
+
+    `qty` is in the bars' split-adjusted share units. It is a whole number of shares
+    as they were on the entry day, so after a later split it need not be whole.
     """
 
     trade_id: str
@@ -111,7 +114,7 @@ class Trade(BaseModel):
     exit_date: date | None = None
     entry_price: float
     exit_price: float | None = None
-    qty: int
+    qty: float
     pnl: float | None = None
     pnl_pct: float | None = None
     bars_held: int | None = None
