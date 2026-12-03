@@ -7,18 +7,26 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
+import pandas as pd
 from alpaca.trading.client import TradingClient
 from alpaca.trading.models import TradeAccount
 
 from rizq.backtest.engine import run_backtest, run_panel_backtest
+from rizq.backtest.entry_day import MinuteBarResolver
 from rizq.backtest.protocol import SignalFunction, Strategy
 from rizq.backtest.schemas import BacktestConfig, BacktestResult
 from rizq.backtest.signals.donchian_breakout import donchian_breakout, donchian_breakout_broad
 from rizq.backtest.signals.sma_cross import sma_cross
-from rizq.config import get_settings
+from rizq.config import Settings, get_settings
 from rizq.data.ingest import ingest_daily_bars
+from rizq.data.minute_bars import fetch_alpaca_minutes
 from rizq.data.query import get_bars, get_sessions
-from rizq.data.universe_import import DEFAULT_SOURCE, import_trade_researcher, load_universe
+from rizq.data.universe_import import (
+    DEFAULT_SOURCE,
+    import_trade_researcher,
+    load_universe,
+    universe_aliases,
+)
 from rizq.funnel.universe import HOLDOUT_START, UniverseRules, summarize, universe_mask
 from rizq.logging_setup import setup_logging
 
@@ -141,6 +149,25 @@ def cmd_universe_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _entry_day_resolver(
+    args: argparse.Namespace, settings: Settings, aliases: dict[str, list[str]] | None = None
+) -> MinuteBarResolver | None:
+    if not args.resolve_entry_day:
+        return None
+
+    def fetch(symbol: str, day: date) -> pd.DataFrame:
+        return fetch_alpaca_minutes(
+            symbol, day, settings.alpaca_paper_api_key, settings.alpaca_paper_secret_key
+        )
+
+    return MinuteBarResolver(settings.curated_zone / "minute_bars", fetch, aliases)
+
+
+def _print_resolver_stats(resolver: MinuteBarResolver | None) -> None:
+    if resolver is not None:
+        print(f"  entry-day minute bars: {dict(sorted(resolver.stats.items()))}")
+
+
 def cmd_backtest_universe(args: argparse.Namespace) -> int:
     settings = get_settings()
     setup_logging(settings.log_level)
@@ -164,9 +191,13 @@ def cmd_backtest_universe(args: argparse.Namespace) -> int:
     cfg = BacktestConfig.from_settings(settings)
     if args.risk_pct is not None:
         cfg = cfg.model_copy(update={"risk_per_trade_pct": args.risk_pct})
-    result = run_panel_backtest(signal, panel, sessions, cfg, universe=mask)
+    resolver = _entry_day_resolver(args, settings, universe_aliases(settings.curated_zone))
+    result = run_panel_backtest(
+        signal, panel, sessions, cfg, universe=mask, entry_day_resolver=resolver
+    )
     result.tickers = [f"universe:{manifest['source_sha256'][:12]}"]
     _print_metrics_summary(result)
+    _print_resolver_stats(resolver)
     if args.out:
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -207,6 +238,11 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     def loader(ticker: str) -> object:
         return get_bars(ticker, data_start, end, settings.curated_zone, adjusted=True)
 
+    def raw_loader(ticker: str) -> object:
+        return get_bars(ticker, data_start, end, settings.curated_zone, adjusted=False)
+
+    resolver = _entry_day_resolver(args, settings)
+
     cfg = BacktestConfig.from_settings(settings)
     if args.risk_pct is not None:
         cfg = cfg.model_copy(update={"risk_per_trade_pct": args.risk_pct})
@@ -216,9 +252,12 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         sessions=sessions,
         bars_loader=loader,  # type: ignore[arg-type]
         cfg=cfg,
+        raw_bars_loader=raw_loader,  # type: ignore[arg-type]
+        entry_day_resolver=resolver,
     )
 
     _print_metrics_summary(result)
+    _print_resolver_stats(resolver)
 
     if args.golden:
         GOLDEN_FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
@@ -336,6 +375,11 @@ def main() -> int:
         type=float,
         default=None,
         help="size entries that carry a stop to risk this fraction of equity (e.g. 0.01)",
+    )
+    bt.add_argument(
+        "--resolve-entry-day",
+        action="store_true",
+        help="settle ambiguous entry-day stops with Alpaca 1-minute bars (cached)",
     )
     bt.add_argument("--golden", action="store_true", help="write/refresh golden fixture")
     bt.add_argument("--out", help="path to write full result JSON")

@@ -12,7 +12,7 @@ Section 19 ("Open Questions") lists decisions explicitly deferred. When work tou
 
 ## Where things stand (2026-12-02) — start here
 
-Phases 1 and 2 are done. **Next is Phase 3, the risk model**, whose first task is resolving entry-day stops with minute bars (spec §17; build order is universe → risk model → trend template → base patterns).
+Phases 1 and 2 are done, and so is the first task of Phase 3 (entry-day stops settled with minute bars). **Next is the rest of Phase 3, the risk model**: stop placement, sizing rules, exit manager, heat and loss caps (spec §17; build order is universe → risk model → trend template → base patterns). Those are trading decisions, so bring options to the operator and use `technical-analyst` before writing rules.
 
 What exists and is trusted:
 
@@ -31,7 +31,9 @@ Known limits, all deliberate, none fixed yet:
 - **Universe thresholds are decided** (2026-12-02): $5 raw close, $6M a day, 60 sessions listed, stocks only. Don't tune them against strategy results. The liquidity floor cannot go below $5M on this snapshot.
 - **The Alpaca fetch is right only for companies listed today.** A dead company whose ticker was reassigned cannot be fetched this way.
 - **No partial exits, no settlement lag, no margin** in the engine. Dividends are stored but not applied.
-- **Entry-day stops are a daily-bar guess** (pessimistic by default). Resolving them with Alpaca minute bars is the first task of Phase 3; spec §17 has the plan and the measurement behind it.
+- **Entry-day stops** are settled from Alpaca minute bars with `--resolve-entry-day` (`src/rizq/backtest/entry_day.py`, cache in `data/curated/minute_bars/`); without the flag, or when the minute bars can't tell, the pessimistic daily-bar rule decides. Golden fixtures run without it.
+- **Other intraday guesses remain and all flatter results**: stops on carried positions fill at the stop even through an intraday gap, buy-stops fill at the trigger, and the entry day's whole high feeds trailing stops. The engine docstring lists them.
+- **The broad Donchian reference run is chaotic.** It is always fully invested with far more candidates than cash, so one changed fill reshuffles everything after it; its total return moved between -55% and -78% across engine fixes. Compare diagnostics and individual trades, not its headline.
 - Spec §19 lists the remaining open questions.
 
 **`~/dev/trade-researcher` is where the universe comes from.** It has the survivorship-free symbol list from Databento (`data/built/itch_daily.parquet`, `securities.parquet`), Alpaca raw bars and corporate actions under `data/raw/alpaca/`, and the builder that follows ticker changes (`data/built/panel_full.npz`, which rizq imports). Its `docs/CHARTER.md` data section explains the sources. It is another agent's active project: read from it, never write to it. The two simulators stay separate by decision (90-day maximum hold and fixed 10% positions are hard rules there). **Databento costs money per request; ask before any Databento call.**

@@ -70,6 +70,7 @@ from typing import Any
 
 import duckdb
 import numpy as np
+import pandas as pd
 
 from rizq.data.panel import FIELDS, PRICE_FIELDS, Panel
 
@@ -94,6 +95,22 @@ def load_universe(curated_zone: Path) -> tuple[Panel, dict[str, Any]]:
         raise UniverseImportError(f"no universe at {root}. Run `rizq ingest universe` first.")
     manifest: dict[str, Any] = json.loads((root / "manifest.json").read_text())
     return Panel.load(root / "panel"), manifest
+
+
+def universe_aliases(curated_zone: Path) -> dict[str, list[str]]:
+    """Panel label -> every ticker that company has traded under, oldest first.
+
+    A label is the latest ticker, so a company's bars on an earlier day may be filed
+    under a different one. Empty when the snapshot has no entities table.
+    """
+    path = universe_dir(curated_zone) / "entities_full.parquet"
+    if not path.exists():
+        return {}
+    ents = pd.read_parquet(path, columns=["label", "symbols"])
+    return {
+        str(label): [s for s in str(symbols).split(",") if s]
+        for label, symbols in zip(ents["label"], ents["symbols"], strict=True)
+    }
 
 
 def split_factor(split: np.ndarray) -> np.ndarray:

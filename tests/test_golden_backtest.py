@@ -85,6 +85,7 @@ def case(request: pytest.FixtureRequest) -> tuple[dict[str, Any], dict[str, Any]
         tickers=TICKERS,
         sessions=sessions,
         bars_loader=lambda t: get_bars(t, DATA_START, END, settings.curated_zone, adjusted=True),
+        raw_bars_loader=lambda t: get_bars(t, DATA_START, END, settings.curated_zone),
         cfg=cfg,
     )
     return json.loads(path.read_text()), result.model_dump(mode="json")

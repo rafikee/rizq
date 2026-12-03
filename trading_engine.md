@@ -712,17 +712,26 @@ explicitly relaxed (well beyond Phase 12).
   fitted to them.
 
 **Phase 3 — Risk model.** *(was Phase 4)*
-- First task: resolve entry-day stops with minute bars. When a buy-stop
-  triggers intraday on a day whose low is at or below the new stop and
-  whose close is above it, fetch that ticker's 1-minute bars for that one
-  day (Alpaca SIP, free on the same keys), walk them to see whether the
-  low came before or after the trigger, and cache the result. Keep the
-  daily-bar rule (`ambiguous_entry_day_stop`) as the fallback when minute
-  data is missing, and keep counting those cases. Measured 2026-12-02 on
-  the Donchian reference run: 6 of 118 trades were ambiguous, and the two
-  readings moved expectancy from 0.68R to 0.81R, so this is not noise.
-  It comes first because stop rules are chosen in this phase and the
-  ambiguity grows as stops tighten.
+- First task, done 2026-12-02: entry-day stops are settled with minute
+  bars. When a buy-stop triggers intraday on a day whose low is at or
+  below the new stop and whose close is above it, `--resolve-entry-day`
+  fetches that ticker's 1-minute bars for that one day (Alpaca SIP, free
+  on the same keys), caches them, and walks them to see whether the low
+  came before or after the trigger. It answers only when the minute bars
+  reproduce the daily high and low and show the low; otherwise the
+  daily-bar rule (`ambiguous_entry_day_stop`) still decides and the case
+  is still counted. On the Donchian reference run all 6 ambiguous trades
+  had the low in the opening minutes and the breakout later, so all 6
+  survived (0.81R against 0.68R under the pessimistic default). On the
+  broad universe, 2019-2023, 38 cases settled as 22 survived and 16
+  stopped. The golden fixtures stay on the daily rule so they need no
+  network.
+- Still daily-bar guesses, all flattering, to measure with minute bars
+  once stop rules are chosen: a stop on a carried position fills at the
+  stop price even if the stock gapped through it intraday; a buy-stop
+  fills at its trigger even if the triggering minute ran past it; the
+  entry day's high counts toward a trailing stop even if it predates the
+  fill.
 - Initial stop placement (structural / N-ATR / pct backstop) as pure
   functions.
 - Position sizing (% account risk per trade) — the engine already
@@ -851,9 +860,9 @@ honest while still being small enough to iterate fast on.
 - Rebalancing and cash-management policy during extended uptrends.
 - Intraday data strategy (when and for what purpose).
 - Treatment of earnings holds vs. earnings-proximity exits.
-- Entry-day stops on trigger entries: decided 2026-12-02. Pessimistic
-  daily-bar default now, minute-bar resolution as the first task of
-  Phase 3 (see §17).
+- Entry-day stops on trigger entries: decided 2026-12-02, built the same
+  day. Minute bars settle them; the pessimistic daily-bar rule is the
+  fallback (see §17).
 - Dividend adjustment. Prices are split-adjusted only. Fine for growth
   names; it understates returns for dividend payers and for SPY as an RS
   benchmark.

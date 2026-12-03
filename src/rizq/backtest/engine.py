@@ -16,11 +16,19 @@ Daily-bar rules:
     must have come after the fill (bought at the open, on a limit, or at the cap),
     it is stopped out that day. For a buy-stop triggered intraday the daily bar does
     not order the low and the trigger: if the close is at or below the stop it is
-    stopped out (the close is after the trigger); otherwise the case is ambiguous,
-    the trade is flagged and counted, and `cfg.ambiguous_entry_day_stop` decides
-    ("stop_out", the pessimistic default, or "carry")
+    stopped out (the close is after the trigger); otherwise the case is ambiguous.
+    An `entry_day_resolver`, when given, is asked first and settles it from minute
+    bars. If there is none or it cannot tell, the trade is flagged and counted, and
+    `cfg.ambiguous_entry_day_stop` decides ("stop_out", the pessimistic default, or
+    "carry")
   - an entry whose fill would be at or below its own stop is not taken (assumes the
     order would be pulled before the open); counted in diagnostics
+  - a print exactly at a trigger or a stop counts as reaching it (`_reached`)
+  - not modelled, all of it flattering: a stop on a carried position fills at the stop
+    price whenever the day traded through it, so an intraday gap through the stop (a
+    halt, news) costs nothing extra; a buy-stop triggered intraday fills at the
+    trigger even if the minute it triggered in ran well past it; and on the entry day
+    `highest_high` is the whole day's high, some of which may predate the fill
   - stops only ever move up
   - a held ticker with no bar for `missing_sessions_to_close` sessions in a row is
     closed at its last close with no further haircut, and flagged. That is generous
@@ -56,6 +64,7 @@ import pandas as pd
 import structlog
 from numpy.typing import NDArray
 
+from rizq.backtest.entry_day import EntryDayQuestion, EntryDayResolver
 from rizq.backtest.protocol import MarketView, PerTickerStrategy, SignalFunction, Strategy
 from rizq.backtest.schemas import (
     BacktestConfig,
@@ -79,6 +88,7 @@ session_date is expected to be pandas datetime64[ns]. Prices are adjusted for sp
 """
 
 ENTRY_DAY_FLAG = "entry-day low at or below stop (intraday order unknown)"
+RESOLVED_FLAG = "entry-day stop settled from minute bars"
 DELISTED_FLAG = "closed at last close after bars stopped"
 
 
@@ -131,6 +141,13 @@ class _EntryFill:
     low_after_fill: bool  # True when the day's low must have printed after the fill
 
 
+def _reached(price: float, level: float) -> bool:
+    """`price >= level`, with a hair of slack. Levels are built by arithmetic (a high plus
+    a cent, a close minus two ATRs, a real price times a split factor), so a print at
+    exactly the level can sit 1e-15 short of it in floating point and must still count."""
+    return price >= level * (1 - 1e-9)
+
+
 def _entry_fill(o: _Order, open_: float, high: float, low: float) -> _EntryFill | None:
     """How the order fills against today's bar, or None if it does not."""
     it = o.intent
@@ -140,14 +157,14 @@ def _entry_fill(o: _Order, open_: float, high: float, low: float) -> _EntryFill 
     assert trigger is not None
     if it.order_type == "stop":
         cap = it.max_price
-        if open_ >= trigger:
+        if _reached(open_, trigger):
             if cap is None or open_ <= cap:
                 return _EntryFill(open_, cap, True)
             # Gapped past the cap: the stop-limit rests at the cap and fills only if
             # price trades back down through it, after which any lower print follows.
             return _EntryFill(cap, cap, True) if low < cap else None
         # Triggered intraday. The low may have come before or after the trigger.
-        return _EntryFill(trigger, cap, False) if high >= trigger else None
+        return _EntryFill(trigger, cap, False) if _reached(high, trigger) else None
     if open_ <= trigger:
         return _EntryFill(open_, trigger, True)
     return _EntryFill(trigger, trigger, True) if low < trigger else None
@@ -160,13 +177,31 @@ def run_backtest(
     bars_loader: BarsLoader,
     cfg: BacktestConfig,
     signal_name: str | None = None,
+    raw_bars_loader: BarsLoader | None = None,
+    entry_day_resolver: EntryDayResolver | None = None,
 ) -> BacktestResult:
     """Run `signal` over per-ticker frames from `bars_loader`. For a handful of tickers;
-    `run_panel_backtest` is the same engine on a prebuilt panel."""
+    `run_panel_backtest` is the same engine on a prebuilt panel.
+
+    `raw_bars_loader` returns the same bars unadjusted. With it, orders are sized at the
+    day's real price and an entry-day resolver can be asked in real prices; without it
+    the engine has only adjusted prices and treats them as real.
+    """
     if not sessions:
         raise ValueError("sessions list is empty")
-    panel = Panel.from_bars({t: bars_loader(t) for t in tickers}, extra_dates=sessions)
-    return run_panel_backtest(signal, panel, sessions, cfg, signal_name=signal_name)
+    panel = Panel.from_bars(
+        {t: bars_loader(t) for t in tickers},
+        raw=None if raw_bars_loader is None else {t: raw_bars_loader(t) for t in tickers},
+        extra_dates=sessions,
+    )
+    return run_panel_backtest(
+        signal,
+        panel,
+        sessions,
+        cfg,
+        signal_name=signal_name,
+        entry_day_resolver=entry_day_resolver,
+    )
 
 
 def run_panel_backtest(
@@ -176,6 +211,7 @@ def run_panel_backtest(
     cfg: BacktestConfig,
     universe: NDArray[np.bool_] | None = None,
     signal_name: str | None = None,
+    entry_day_resolver: EntryDayResolver | None = None,
 ) -> BacktestResult:
     """Run `signal` over `sessions`. Accepts a `Strategy` or a per-ticker `SignalFunction`.
 
@@ -249,9 +285,9 @@ def run_panel_backtest(
                 ex = pos.pending_exit
                 reason = ex.reasons[0] if ex.reasons else "exit_long"
                 close_position(pos, current, open_ * (1 - slip), reason, ex)
-            elif pos.stop is not None and open_ <= pos.stop:
+            elif pos.stop is not None and _reached(pos.stop, open_):
                 close_position(pos, current, open_ * (1 - slip), "stop_gap")
-            elif pos.stop is not None and low <= pos.stop:
+            elif pos.stop is not None and _reached(pos.stop, low):
                 close_position(pos, current, pos.stop * (1 - slip), "stop")
 
         # 2. Entries from orders placed at earlier closes.
@@ -309,14 +345,33 @@ def run_panel_backtest(
                 flags=list(it.flags),
             )
             positions[it.ticker] = pos
-            if pos.stop is not None and low <= pos.stop:
-                if fill.low_after_fill or close <= pos.stop:
+            if pos.stop is not None and _reached(pos.stop, low):
+                if fill.low_after_fill or _reached(pos.stop, close):
                     # The low (or the close) is known to come after the fill.
                     close_position(pos, current, pos.stop * (1 - slip), "stop")
-                else:
+                    continue
+                verdict = None
+                if entry_day_resolver is not None:
+                    adj = _adjustment(panel, t, j)
+                    verdict = entry_day_resolver(
+                        EntryDayQuestion(
+                            ticker=it.ticker,
+                            day=current,
+                            trigger=fill.price / adj,
+                            stop=pos.stop / adj,
+                            day_high=high / adj,
+                            day_low=low / adj,
+                        )
+                    )
+                if verdict is None:
                     diag["entry_day_low_at_or_below_stop"] += 1
                     pos.flags.append(ENTRY_DAY_FLAG)
                     if cfg.ambiguous_entry_day_stop == "stop_out":
+                        close_position(pos, current, pos.stop * (1 - slip), "stop")
+                else:
+                    diag[f"entry_day_stop_resolved_{verdict}"] += 1
+                    pos.flags.append(f"{RESOLVED_FLAG}: {verdict}")
+                    if verdict == "stopped":
                         close_position(pos, current, pos.stop * (1 - slip), "stop")
         orders = still_resting
 
