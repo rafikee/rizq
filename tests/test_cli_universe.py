@@ -23,4 +23,4 @@ def test_a_universe_backtest_into_the_holdout_years_is_refused(
         include_holdout=False,
     )
     assert cli.cmd_backtest_universe(args) == 2
-    assert "held out" in capsys.readouterr().out
+    assert "holdout" in capsys.readouterr().out

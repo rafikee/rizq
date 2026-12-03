@@ -25,16 +25,16 @@ from numpy.typing import NDArray
 from rizq.data.panel import Panel
 
 HOLDOUT_START = date(2024, 1, 1)
-"""Provisional. Nothing on the broad universe has been run from this date on, and the
-CLI refuses to unless told. The real policy is an open question (spec §19)."""
+"""Decided 2026-12-02 (spec §19). Rules are developed on sessions before this date. From
+it on is the holdout, run once per finished rule; the CLI refuses it unless told."""
 
 
 @dataclass(frozen=True)
 class UniverseRules:
-    """The defaults are placeholders. The liquidity default sits a little above the
-    source panel's $5M hindsight screen because the two averages are not computed the
-    same way (bars vs sessions, before vs after bad bars are blanked), so a floor of
-    exactly $5M would sit on the edge of what the file contains."""
+    """The defaults are the operator's choice (2026-12-02). The liquidity default sits a
+    little above the source panel's $5M hindsight screen because the two averages are
+    not computed the same way (bars vs sessions, before vs after bad bars are blanked),
+    so a floor of exactly $5M would sit on the edge of what the file contains."""
 
     min_price: float = 5.0
     min_dollar_volume: float = 6_000_000.0

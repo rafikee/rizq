@@ -25,10 +25,10 @@ What exists and is trusted:
 
 Known limits, all deliberate, none fixed yet:
 
-- **Nothing has been run on the broad universe after 2023.** Keep it that way until a holdout policy is decided (spec §19). The CLI refuses `--end` from 2024 on without `--include-holdout`; don't pass it unasked.
+- **2024 onward is the holdout** (decided 2026-12-02). Rules are developed on 2019-2023 and the holdout is run once per finished rule. The CLI refuses `--end` from 2024 on without `--include-holdout`; never pass it unless the operator asks for a holdout run by name.
 - **Prices carry future splits.** Anything in dollars or shares (a price floor, a tick, a share-volume rule) must go through `raw_close`; the engine already sizes orders at the day's real price. Anything cross-sectional (breadth, RS rank) must be computed over `market.eligible`, because the panel's columns were chosen with hindsight.
 - **The universe is a snapshot, not a feed.** rizq cannot refresh it; it re-imports whatever trade-researcher last built. Some companies bought mid-year are missing their final partial year in that source (ULTI is missing January-May 2019).
-- **The universe filter's thresholds are placeholders** ($5, $6M a day, 60 sessions) until the operator sets them. The liquidity floor cannot go below $5M on this snapshot.
+- **Universe thresholds are decided** (2026-12-02): $5 raw close, $6M a day, 60 sessions listed, stocks only. Don't tune them against strategy results. The liquidity floor cannot go below $5M on this snapshot.
 - **The Alpaca fetch is right only for companies listed today.** A dead company whose ticker was reassigned cannot be fetched this way.
 - **No partial exits, no settlement lag, no margin** in the engine. Dividends are stored but not applied.
 - **Entry-day stops are a daily-bar guess** (pessimistic by default). Resolving them with Alpaca minute bars is the first task of Phase 3; spec §17 has the plan and the measurement behind it.

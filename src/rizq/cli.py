@@ -150,8 +150,8 @@ def cmd_backtest_universe(args: argparse.Namespace) -> int:
 
     if end >= HOLDOUT_START and not args.include_holdout:
         print(
-            f"--end is on or after {HOLDOUT_START}, which is held out until a holdout policy "
-            "is decided (spec §19). Pass --include-holdout to run there anyway."
+            f"--end is on or after {HOLDOUT_START}, which is the holdout (spec §19): it is "
+            "run once per finished rule. Pass --include-holdout for that run."
         )
         return 2
     panel, manifest = load_universe(settings.curated_zone)
