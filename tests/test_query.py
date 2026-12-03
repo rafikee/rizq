@@ -6,7 +6,12 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from rizq.data.query import _apply_splits, get_bars, get_sessions
+from rizq.data.query import (
+    MissingCorporateActionsError,
+    _apply_splits,
+    get_bars,
+    get_sessions,
+)
 
 
 def _write_bars(curated: Path, ticker: str, start: date, prices: list[float]) -> None:
@@ -126,3 +131,53 @@ def test_apply_splits_compounds_multiple_splits() -> None:
     assert adjusted["close"].tolist() == pytest.approx(
         [100.0 / 6, 100.0 / 3, 100.0 / 3, 100.0, 100.0]
     )
+
+
+def test_get_bars_adjusted_without_corporate_actions_fails_closed(tmp_path: Path) -> None:
+    _write_bars(tmp_path, "AMD", date(2024, 1, 1), [100.0, 110.0])
+    with pytest.raises(MissingCorporateActionsError):
+        get_bars("AMD", date(2024, 1, 1), date(2024, 1, 2), tmp_path, adjusted=True)
+
+
+def test_engine_on_adjusted_bars_sees_no_gap_across_a_split(tmp_path: Path) -> None:
+    """A position held through a 10-for-1 split must not be stopped out by it."""
+    from rizq.backtest.engine import run_backtest
+    from rizq.backtest.schemas import BacktestConfig, EnterLong
+
+    start = date(2024, 1, 1)
+    _write_bars(tmp_path, "TTD", start, [600.0, 600.0, 600.0, 60.0, 61.0])
+    _write_splits(
+        tmp_path,
+        [
+            {
+                "ticker": "TTD",
+                "effective_date": pd.Timestamp(start + timedelta(days=3)),
+                "kind": "split",
+                "split_ratio": 10.0,
+                "cash_amount": None,
+            }
+        ],
+    )
+    sessions = get_sessions(["TTD"], start, start + timedelta(days=4), tmp_path)
+
+    class BuyOnce:
+        name = "buy_once"
+
+        def on_close(self, market, positions):  # type: ignore[no-untyped-def]
+            if market.asof == sessions[0]:
+                return [EnterLong(ticker="TTD", stop_price=55.0, reasons=["x"])]
+            return []
+
+    result = run_backtest(
+        signal=BuyOnce(),
+        tickers=["TTD"],
+        sessions=sessions,
+        bars_loader=lambda t: get_bars(t, start, sessions[-1], tmp_path, adjusted=True),
+        cfg=BacktestConfig(initial_capital=100_000.0, slippage_bps=0.0, position_pct=0.10),
+    )
+
+    (trade,) = result.trades
+    assert trade.status == "open"
+    assert trade.entry_price == pytest.approx(60.0)
+    assert trade.qty == 166
+    assert trade.exit_price == pytest.approx(61.0)

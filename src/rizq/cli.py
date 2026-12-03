@@ -11,16 +11,18 @@ from alpaca.trading.client import TradingClient
 from alpaca.trading.models import TradeAccount
 
 from rizq.backtest.engine import run_backtest
-from rizq.backtest.protocol import SignalFunction
+from rizq.backtest.protocol import SignalFunction, Strategy
 from rizq.backtest.schemas import BacktestConfig, BacktestResult
+from rizq.backtest.signals.donchian_breakout import donchian_breakout
 from rizq.backtest.signals.sma_cross import sma_cross
 from rizq.config import get_settings
 from rizq.data.ingest import ingest_daily_bars
 from rizq.data.query import get_bars, get_sessions
 from rizq.logging_setup import setup_logging
 
-SIGNAL_REGISTRY: dict[str, SignalFunction] = {
+SIGNAL_REGISTRY: dict[str, SignalFunction | Strategy] = {
     sma_cross.name: sma_cross,
+    donchian_breakout.name: donchian_breakout,
 }
 
 GOLDEN_FIXTURE_DIR = Path("tests/golden")
@@ -51,10 +53,8 @@ def cmd_ingest_bars(args: argparse.Namespace) -> int:
     start = date.fromisoformat(args.start)
     end = date.fromisoformat(args.end)
 
-    counts = ingest_daily_bars(
-        tickers=tickers, start=start, end=end, settings=settings, dataset=args.dataset
-    )
-    print(f"Ingested daily bars for {len(counts)} ticker(s) from {args.dataset}:")
+    counts = ingest_daily_bars(tickers=tickers, start=start, end=end, settings=settings)
+    print(f"Ingested daily bars for {len(counts)} ticker(s) from Alpaca (SIP, raw):")
     for ticker, n in sorted(counts.items()):
         print(f"  {ticker}: {n} rows")
     return 0
@@ -85,6 +85,8 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         return get_bars(ticker, data_start, end, settings.curated_zone, adjusted=True)
 
     cfg = BacktestConfig.from_settings(settings)
+    if args.risk_pct is not None:
+        cfg = cfg.model_copy(update={"risk_per_trade_pct": args.risk_pct})
     result = run_backtest(
         signal=signal,
         tickers=tickers,
@@ -112,7 +114,10 @@ def cmd_backtest(args: argparse.Namespace) -> int:
 def _print_metrics_summary(result: BacktestResult) -> None:
     print(f"\n{result.signal_name}  {result.start} -> {result.end}")
     print(f"  tickers: {','.join(result.tickers)}")
-    print(f"  trades: {int(result.metrics.get('num_trades', 0))}")
+    print(
+        f"  trades: {int(result.metrics.get('num_trades', 0))} closed, "
+        f"{int(result.metrics.get('num_open_trades', 0))} still open"
+    )
     print(f"  total return: {result.metrics.get('total_return', 0):.2%}")
     print(f"  CAGR: {result.metrics.get('cagr', 0):.2%}")
     print(f"  max drawdown: {result.metrics.get('max_drawdown', 0):.2%}")
@@ -120,7 +125,10 @@ def _print_metrics_summary(result: BacktestResult) -> None:
     print(f"  invested Sharpe: {result.metrics.get('invested_sharpe', 0):.2f}")
     print(f"  time in market: {result.metrics.get('time_in_market', 0):.2%}")
     print(f"  hit rate: {result.metrics.get('hit_rate', 0):.2%}")
+    print(f"  expectancy: {result.metrics.get('expectancy_r', 0):.2f}R (closed trades with a stop)")
     print(f"  final equity: ${result.metrics.get('final_equity', 0):,.2f}")
+    if result.diagnostics:
+        print(f"  diagnostics: {result.diagnostics}")
 
 
 def _serialize_result(result: BacktestResult) -> str:
@@ -150,15 +158,12 @@ def main() -> int:
 
     ingest = sub.add_parser("ingest", help="ingest market data into the curated zone")
     ingest_sub = ingest.add_subparsers(dest="ingest_cmd", required=True)
-    ingest_bars = ingest_sub.add_parser("bars", help="daily OHLCV bars from Databento")
+    ingest_bars = ingest_sub.add_parser(
+        "bars", help="daily OHLCV bars + splits/dividends from Alpaca (merged into curated)"
+    )
     ingest_bars.add_argument("--start", required=True, help="start date YYYY-MM-DD")
     ingest_bars.add_argument("--end", required=True, help="end date YYYY-MM-DD")
     ingest_bars.add_argument("--tickers", required=True, help="comma-separated tickers")
-    ingest_bars.add_argument(
-        "--dataset",
-        default="XNAS.ITCH",
-        help="Databento dataset (XNAS.ITCH for NASDAQ-listed, XNYS.PILLAR for NYSE)",
-    )
 
     bt = sub.add_parser("backtest", help="run a backtest")
     bt.add_argument("signal", help=f"signal name (one of: {sorted(SIGNAL_REGISTRY)})")
@@ -169,6 +174,12 @@ def main() -> int:
         "--data-start",
         default=None,
         help="data window start (defaults to --start minus 365 days for signal pre-warm)",
+    )
+    bt.add_argument(
+        "--risk-pct",
+        type=float,
+        default=None,
+        help="size entries that carry a stop to risk this fraction of equity (e.g. 0.01)",
     )
     bt.add_argument("--golden", action="store_true", help="write/refresh golden fixture")
     bt.add_argument("--out", help="path to write full result JSON")

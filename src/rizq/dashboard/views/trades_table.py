@@ -16,6 +16,7 @@ def render(result: BacktestResult) -> Trade | None:
             {
                 "trade_id": t.trade_id,
                 "ticker": t.ticker,
+                "status": t.status,
                 "entry_date": t.entry_date,
                 "exit_date": t.exit_date,
                 "entry_price": t.entry_price,
@@ -24,6 +25,7 @@ def render(result: BacktestResult) -> Trade | None:
                 "pnl": t.pnl,
                 "pnl_pct": (t.pnl_pct or 0) * 100,
                 "bars_held": t.bars_held,
+                "R": t.r_multiple,
                 "exit_reason": t.exit_reason,
             }
             for t in result.trades
@@ -41,6 +43,7 @@ def render(result: BacktestResult) -> Trade | None:
             "exit_price": st.column_config.NumberColumn("Exit", format="$%.2f"),
             "pnl": st.column_config.NumberColumn("P&L", format="$%.2f"),
             "pnl_pct": st.column_config.NumberColumn("P&L %", format="%.2f%%"),
+            "R": st.column_config.NumberColumn("R", format="%.2f"),
         },
     )
 

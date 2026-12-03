@@ -19,7 +19,13 @@ def get_bars(
     """Return daily bars for `ticker` in [start, end], sorted ascending.
 
     With `adjusted=True`, splits are applied at query time (back-adjusted prices,
-    forward-adjusted volume). Dividends are ignored in Phase 1.
+    forward-adjusted volume) using every split known today, so the latest bar is always
+    in real prices. Dividends are not applied. Raises `MissingCorporateActionsError`
+    if corporate actions were never ingested.
+
+    Adjusted prices are for indicators and returns. A filter on the price level as it
+    was on the day (a $5 floor, say) must use `adjusted=False`: on adjusted data it
+    selects on splits that had not happened yet. Dollar volume is the same either way.
     """
     bars_glob = str(curated_zone / "bars" / "**" / "*.parquet")
     con = duckdb.connect(":memory:")
@@ -69,23 +75,19 @@ def get_sessions(
     return [pd.Timestamp(ts).date() for ts in df["session_date"]]
 
 
-_split_warning_emitted = False
+class MissingCorporateActionsError(RuntimeError):
+    """Adjusted prices were requested but corporate actions were never ingested."""
 
 
 def _load_splits(con: duckdb.DuckDBPyConnection, ticker: str, curated_zone: Path) -> pd.DataFrame:
     actions_path = curated_zone / "corporate_actions" / "data.parquet"
     if not actions_path.exists():
-        global _split_warning_emitted
-        if not _split_warning_emitted:
-            import structlog
-
-            structlog.get_logger(__name__).warning(
-                "adjusted_requested_but_no_corporate_actions",
-                path=str(actions_path),
-                note="Returning unadjusted prices. Ingest corporate actions before Phase 5.",
-            )
-            _split_warning_emitted = True
-        return pd.DataFrame(columns=["effective_date", "split_ratio"])
+        # Fail closed. Returning unadjusted prices here once put a 10-for-1 split into a
+        # backtest as a 90% overnight loss.
+        raise MissingCorporateActionsError(
+            f"adjusted=True but {actions_path} does not exist. "
+            "Run `rizq ingest bars`, which fetches corporate actions alongside the bars."
+        )
     return con.execute(
         f"""
         SELECT effective_date, split_ratio

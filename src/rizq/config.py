@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     backtest_initial_capital: float = 100_000.0
     backtest_slippage_bps: float = 10.0
     backtest_position_pct: float = 0.10
+    backtest_risk_per_trade_pct: float | None = None
 
     log_level: str = "INFO"
 
@@ -39,4 +40,8 @@ def get_settings() -> Settings:
             f"ALPACA_PAPER_BASE_URL must point at the paper endpoint. "
             f"Got {s.alpaca_paper_base_url!r}."
         )
+    if not s.alpaca_paper_api_key.startswith("PK"):
+        # The base-URL check above does not cover the market-data clients, which have no
+        # paper/live distinction. Alpaca paper key IDs start with PK, live ones with AK.
+        raise ValueError("ALPACA_PAPER_API_KEY is not a paper key (expected a PK prefix).")
     return s

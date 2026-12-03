@@ -605,7 +605,7 @@ stale data, outliers). A data-quality dashboard surfaces these.
 Opinionated defaults. All of these are replaceable; the architecture does
 not depend on any one choice.
 
-- **Language.** Python 3.11+.
+- **Language.** Python 3.13.
 - **Config.** YAML files validated by Pydantic.
 - **Secrets.** Local `.env` in early phases; secret manager when hosted.
 - **Data storage.**
@@ -618,16 +618,24 @@ not depend on any one choice.
   there are multiple interdependent jobs. Dagster's asset model maps
   well to this domain.
 - **Broker SDK.** `alpaca-py`.
-- **Market & fundamentals data.** Alpaca (equities), FRED/ALFRED (macro),
-  plus one of FMP / Finnhub / SimFin / Tiingo for fundamentals and news.
-  Swappable behind a provider interface.
+- **Market & fundamentals data.** Alpaca SIP for prices (raw daily bars,
+  regular session, consolidated volume) and for splits and dividends.
+  Databento names the universe once it widens: its per-exchange daily
+  files list every symbol that traded each day, dead companies included,
+  which Alpaca's asset list cannot do. Databento's own daily bars are
+  never a price source (they include extended-hours prints and carry one
+  venue's volume). FRED/ALFRED for macro, plus one of FMP / Finnhub /
+  SimFin / Tiingo for fundamentals and news. Swappable behind a provider
+  interface.
 - **Testing.** pytest for unit tests; a "golden backtest" reference run
   as a regression test.
 - **Dashboard.** Streamlit for the first internal UI.
 - **Alerts.** Email (SMTP) or a Slack/Discord/Telegram webhook.
-- **Version control.** Git, monorepo, feature branches.
-- **Hosting.** Local machine first; small VPS (e.g., Hetzner) once
-  continuous running is needed. Containerization deferred.
+- **Version control.** Git, monorepo, commits straight to `main`.
+- **Hosting.** Research runs on the local machine. A container is deployed
+  to baradapi (Raspberry Pi, Coolify) on every push to `main`; today it
+  serves only health checks and becomes the home of the nightly job in
+  Phase 8.
 
 ---
 
@@ -647,45 +655,65 @@ explicitly relaxed (well beyond Phase 12).
 - Container deploys to baradapi via Coolify on every push to `main`.
 - Paper-only safety guard enforced at config load.
 
-**Phase 1 — Data layer + backtest framework.**
-- Daily-bar ingestion from Alpaca for a small, hand-picked stock list
-  (chosen for *engine* exercise, not strategy validation — see note
-  below).
-- Curated Parquet zone partitioned by date; DuckDB query layer.
-- Backtest engine that loops over dates and calls signal functions
-  pinned to `as_of_date`. Same signal functions are designed to drive
-  the live screen later (spec §3.8).
-- Trivial reference signal (e.g., 50/200 MA cross) used to prove the
-  engine end-to-end: entry, stop, exit, PnL math, performance metrics.
-- Golden backtest reference established.
+**Phase 1 — Data layer + backtest framework.** *(done; reworked 2026-12-02)*
+- Daily-bar ingestion from Alpaca (SIP, raw) for a small, hand-picked
+  stock list (chosen for *engine* exercise, not strategy validation — see
+  note below). Splits and dividends ingested alongside; splits applied at
+  query time.
+- Curated Parquet zone, one file per ticker, merged on ingest; DuckDB
+  query layer.
+- Backtest engine that loops over dates and calls a `Strategy` once per
+  session after the close. The strategy sees every ticker's bars through
+  that close plus its own open positions, and returns order intents
+  (market-on-open, buy-stop, limit, exit, raise-stop) that trade next
+  session. Same strategy code is meant to drive the live screen later
+  (spec §3.8).
+- Engine simulates stops and trigger entries against the daily bar, sizes
+  by % of equity at risk, reports positions still open, and closes a
+  holding that stops trading.
+- Two golden backtests: a 50/200 MA cross (market-on-open, signal exits)
+  and a Donchian breakout (buy-stops, risk sizing, trailing stops).
 
-**Phase 2 — Minervini trend template.**
+**Phase 2 — Universe expansion.** *(was Phase 5)*
+- Widen beyond the hand-picked list to a survivorship-free universe of
+  US common stocks and plain ETFs. Document the remaining bias
+  explicitly.
+- Universe filter as a pure function: liquidity (20-day average dollar
+  volume) and price floor on *raw* prices, security type, minimum
+  listing age.
+- Data access and engine made fast enough for thousands of tickers
+  (dates x symbols arrays rather than one DataFrame per ticker).
+- Ticker reuse and symbols Alpaca cannot price are counted and reported,
+  never silently dropped.
+- This comes before any strategy rule because RS rank cannot be computed
+  on eight names, and a pattern detector tuned by eye on eight names is
+  fitted to them.
+
+**Phase 3 — Risk model.** *(was Phase 4)*
+- Initial stop placement (structural / N-ATR / pct backstop) as pure
+  functions.
+- Position sizing (% account risk per trade) — the engine already
+  supports it; this phase picks the rules.
+- Exit manager: trailing stop, MA break. Partial profit-taking needs
+  partial exits in the engine, which do not exist yet.
+- Portfolio heat tracker and a cap on open positions.
+- Daily/weekly loss caps modeled in the backtest.
+- This comes before the entry rules because an entry tested without its
+  stop and exit is not the trade that would be taken.
+
+**Phase 4 — Minervini trend template + relative strength.** *(was Phase 2)*
+- RS rank across the universe (needs the cross-sectional view the
+  strategy contract now provides).
 - Eight-checkpoint trend template implemented as signal functions.
-- Backtested across the hand-picked universe.
 - Pivot identification logic (simple rules; no base-pattern detection
-  yet).
+  yet), entered with buy-stops.
+- Backtested across the broad universe with the Phase 3 risk model.
 
-**Phase 3 — Base pattern detection.**
+**Phase 5 — Base pattern detection.** *(was Phase 3)*
 - VCP, flat base, cup/handle, high-tight-flag detection.
 - Outputs base type, depth, length, pivot, contraction count, volume
   dry-up flag.
 - Combined with the trend template in the backtester.
-
-**Phase 4 — Risk model.**
-- Initial stop placement (structural / N-ATR / pct backstop).
-- Position sizing (% account risk per trade).
-- Exit manager: trailing stop, MA break, partial profit take.
-- Portfolio heat tracker.
-- Daily/weekly loss caps modeled in the backtest.
-- All of the above are pure functions tested through the backtest first.
-
-**Phase 5 — Universe expansion.**
-- Widen beyond the hand-picked list. Document the survivorship/selection
-  bias explicitly.
-- Compare strategy results across hand-picked vs. broader universes —
-  the gap is the bias you were carrying.
-- Decide here whether to invest in proper point-in-time constituent
-  data.
 
 **Phase 6 — Regime engine.**
 - Simple version: 4-5 indicators (trend, breadth, credit, volatility),
@@ -741,6 +769,18 @@ explicitly relaxed (well beyond Phase 12).
 
 ---
 
+**Build-path changes.**
+
+- *2026-12-02.* Phases 2-5 reordered: universe, then risk model, then
+  trend template, then base patterns. Price source moved from Databento
+  per-exchange bars to Alpaca SIP after finding that the Databento bars
+  carried extended-hours prints, one venue's volume, and no split
+  adjustment (TTD's 10-for-1 sat in the first golden backtest as a 90%
+  overnight drop). The per-ticker `SignalFunction` contract was widened
+  to `Strategy` with order intents; the old contract still runs through
+  an adapter. Moving the nightly screen (Phase 8) earlier was considered
+  and declined: the operator has other screeners for now.
+
 **Note on hand-picked universes (Phase 1).** Hand-picked stocks have
 worse bias than any index — picking names you remember as winners makes
 the backtest tell you what you already believe. Phase 1 backtests
@@ -778,6 +818,28 @@ honest while still being small enough to iterate fast on.
 - Rebalancing and cash-management policy during extended uptrends.
 - Intraday data strategy (when and for what purpose).
 - Treatment of earnings holds vs. earnings-proximity exits.
+- Entry-day stops on trigger entries. When a buy-stop triggers intraday
+  on a day whose low is at or below the new stop but whose close is above
+  it, a daily bar cannot say which came first. The engine takes the
+  pessimistic reading by default (stopped out that day), flags the trade
+  and counts it; `ambiguous_entry_day_stop="carry"` gives the other
+  reading. On wide-range breakout days the pessimistic reading throws
+  away real winners, so the gap between the two modes is worth measuring
+  before trusting either. Resolving it properly needs intraday bars for
+  those stock-days (ties to the intraday question above).
+- Dividend adjustment. Prices are split-adjusted only. Fine for growth
+  names; it understates returns for dividend payers and for SPY as an RS
+  benchmark.
+- How rizq and `trade-researcher` share work. That project (started
+  2026-12-02) has a survivorship-free universe from Databento, Alpaca raw
+  bars for it, and a simulator with settlement and a cost model. Phase 2
+  should read its downloaded data rather than fetch it again. Whether
+  the two simulators stay separate is undecided: trade-researcher's has
+  a 90-day maximum hold and fixed 10% positions as hard rules, which
+  conflict with letting winners run and with risk-based sizing here.
+- Cash model in the backtest. The engine spends cash the moment a sale
+  fills (no settlement lag) and never borrows. Decide whether to model a
+  margin account's buying power or T+1 settlement.
 
 ---
 

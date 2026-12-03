@@ -10,6 +10,31 @@ Section 19 ("Open Questions") lists decisions explicitly deferred. When work tou
 
 ---
 
+## Where things stand (2026-12-02) — start here
+
+Phase 1 is done and was reworked after a review. **Next is Phase 2, universe expansion** (spec §17, reordered that day: universe → risk model → trend template → base patterns).
+
+What exists and is trusted:
+
+- **Data**: `rizq ingest bars` pulls raw SIP daily bars, splits and dividends from Alpaca into `data/curated/` (gitignored; merges, never overwrites). `get_bars(adjusted=True)` applies splits at query time and raises if corporate actions were never ingested. `src/rizq/data/alpaca_source.py` explains how a ticker is tied to one company.
+- **Engine**: `src/rizq/backtest/engine.py`. A `Strategy` (`protocol.py`) is called once per session after the close with every ticker's bars and its open positions, and returns intents (`schemas.py`: `EnterLong` as market-on-open / buy-stop / limit, `ExitLong`, `SetStop`). The fill rules are in the engine's module docstring; each has a hand-computed test in `tests/test_engine_orders.py`. The old per-ticker `SignalFunction` still runs through `PerTickerStrategy`.
+- **Golden backtests**: `tests/golden/`, regenerate commands in `tests/test_golden_backtest.py`. They need local data and skip without it. The rewritten engine reproduced the pre-rewrite SMA fixture to the cent on the old bars, so the fixture change on 2026-12-02 is the data change alone.
+- `backtest-auditor` and `execution-safety-reviewer` reviewed the above; their findings were applied.
+
+Known limits, all deliberate, none fixed yet:
+
+- **One DataFrame per ticker.** Fine for 8 names, too slow for thousands. Phase 2 needs dates × symbols arrays.
+- **Strategies see adjusted bars only.** A $-price floor needs raw prices, which `MarketView` does not carry yet.
+- **The Alpaca fetch is right only for companies listed today.** A dead company whose ticker was reassigned cannot be fetched this way.
+- **No partial exits, no settlement lag, no margin** in the engine. Dividends are stored but not applied.
+- Spec §19 lists the open questions, including the entry-day stop ambiguity.
+
+**`~/dev/trade-researcher` overlaps with Phase 2.** It already has a survivorship-free symbol list from Databento (`data/built/itch_daily.parquet`, `securities.parquet`), Alpaca raw bars and corporate actions for it under `data/raw/alpaca/`, and working code for ticker reuse. Read its `docs/CHARTER.md` data section before writing any Phase 2 code, and read its downloaded data instead of buying or fetching it again. It is another agent's active project: read from it, never write to it. Its simulator is not a drop-in for this one (90-day maximum hold and fixed 10% positions are hard rules there). **Databento costs money per request; ask before any Databento call.**
+
+Keys: `.env` uses the Alpaca paper pair and Databento key from `~/.config/trade-researcher/env` (switched 2026-12-02; the previous `.env` is at `~/.config/rizq/env.pre-20261202`). Config load refuses an Alpaca key that does not start with `PK`.
+
+---
+
 ## Hard rules — these are not negotiable
 
 1. **Paper trading only.** `ALPACA_PAPER_BASE_URL` must point at the paper endpoint. Live credentials are not stored in this repo and not used by any code path. Any change to broker config requires explicit confirmation from the user, every time.
@@ -65,7 +90,7 @@ Each is a *reviewer*, not an implementer. I (main Claude) write the code; they c
 
 Two rules to remember every time we run or interpret a backtest:
 
-1. **A hand-picked-universe backtest validates the *engine*, not the *strategy*.** Phase 1 deliberately uses ~10 hand-picked stocks. That's enough to prove entries, exits, fills, stops, sizing, and PnL math are correct. It is **not** enough to claim a strategy works. Selection bias on hand-picked names is worse than survivorship bias on any index — you used the answer to pick the test data. When reporting Phase 1 results, the questions are *"did the engine compute these correctly?"* not *"is the trend template profitable?"* The latter waits for Phase 5.
+1. **A hand-picked-universe backtest validates the *engine*, not the *strategy*.** Phase 1 deliberately uses ~10 hand-picked stocks. That's enough to prove entries, exits, fills, stops, sizing, and PnL math are correct. It is **not** enough to claim a strategy works. Selection bias on hand-picked names is worse than survivorship bias on any index — you used the answer to pick the test data. When reporting Phase 1 results, the questions are *"did the engine compute these correctly?"* not *"is the trend template profitable?"* The latter waits for Phase 4, on the broad universe Phase 2 builds.
 
 2. **Strategy validation requires a less-biased universe.** Once the engine is solid, scaling the universe is what turns a backtest into evidence. Until then, report numbers without interpretation, and don't form opinions about the rules from the small-universe runs.
 
@@ -83,7 +108,7 @@ Opinionated and chosen — not the only valid picks, but consistent picks. Don't
 - **pydantic v2** for all schemas (Watchlist Row, ThemeScore, RegimeReading, config) and settings.
 - **SQLAlchemy 2.0 + Alembic** for the stateful tables (orders, fills, positions, journal, signals_log, regime_log, audit_log). Backing store: SQLite at `/data/rizq.db` (mounted volume in production).
 - **DuckDB + Parquet** for the analytical/feature zones (price history, watchlist snapshots, computed features). Partition Parquet by date.
-- **alpaca-py** for the broker (paper).
+- **alpaca-py** for the broker (paper) and for market data: raw SIP daily bars, splits, dividends. **Databento is never a price source** — its per-exchange daily bars include extended-hours prints and one venue's volume. It names the universe (which symbols traded each day, dead ones included).
 - **structlog** for structured logging. JSON in production, console-friendly in dev.
 - **httpx** for HTTP. **tenacity** for retries on ingestion.
 - **Streamlit** for the first dashboard.
@@ -123,7 +148,7 @@ rizq/
 └── scripts/                    # one-off ops scripts
 ```
 
-Build follows spec §17 phases. Don't sprint ahead — each phase must leave the system in a working state.
+Build follows spec §17 phases (reordered 2026-12-02: universe, risk model, trend template, base patterns). Don't sprint ahead — each phase must leave the system in a working state.
 
 ---
 

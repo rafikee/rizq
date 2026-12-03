@@ -32,13 +32,9 @@ def alpaca_health() -> dict[str, Any]:
         account = cast(TradeAccount, client.get_account())
     except Exception as e:
         log.error("alpaca_health_failed", error=str(e))
-        raise HTTPException(status_code=503, detail=f"alpaca unreachable: {e}") from e
+        raise HTTPException(status_code=503, detail="alpaca unreachable") from e
 
-    log.info("alpaca_health_ok", account_id=str(account.id), status=str(account.status))
-    return {
-        "status": "ok",
-        "paper": True,
-        "account_status": str(account.status),
-        "buying_power": float(account.buying_power or 0),
-        "equity": float(account.equity or 0),
-    }
+    # This route is unauthenticated. It says whether the paper account is reachable and
+    # nothing about what is in it; `rizq health` on the CLI prints the balances.
+    log.info("alpaca_health_ok", status=str(account.status))
+    return {"status": "ok", "paper": True, "account_status": str(account.status)}

@@ -1,21 +1,58 @@
+"""The daily backtest engine.
+
+One session, in order:
+  1. exits: sells queued for the open, then protective stops against the day's bar
+  2. entries: resting orders from earlier closes fill against the day's bar
+  3. after the close: positions are marked, the strategy sees data through today's
+     close plus its open positions, and returns intents that trade next session
+
+Daily-bar rules:
+  - a stop the open gaps through fills at the open, not at the stop price
+  - a buy-stop the open gaps over fills at the open. With `max_price` it is a
+    stop-limit: past the cap it fills only if price trades back below the cap
+  - a limit or cap fill needs price to trade *through* the level (low < level), and
+    never fills above it; every other fill pays `slippage_bps`
+  - entry-day stops. If the low is at or below the new position's stop and the low
+    must have come after the fill (bought at the open, on a limit, or at the cap),
+    it is stopped out that day. For a buy-stop triggered intraday the daily bar does
+    not order the low and the trigger: if the close is at or below the stop it is
+    stopped out (the close is after the trigger); otherwise the case is ambiguous,
+    the trade is flagged and counted, and `cfg.ambiguous_entry_day_stop` decides
+    ("stop_out", the pessimistic default, or "carry")
+  - an entry whose fill would be at or below its own stop is not taken (assumes the
+    order would be pulled before the open); counted in diagnostics
+  - stops only ever move up
+  - a held ticker with no bar for `missing_sessions_to_close` sessions in a row is
+    closed at its last close with no further haircut, and flagged. That is generous
+    for a bankruptcy and about right for a cash acquisition
+  - orders are sized when placed and fill in the order the strategy returned them,
+    so when cash runs short the strategy's ordering decides who gets it
+
+Prices are whatever the bars loader returns. The CLI passes split-adjusted bars, so
+share counts and price levels are in today's share units throughout.
+"""
+
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 
+import numpy as np
 import pandas as pd
 import structlog
 
-from rizq.backtest.protocol import SignalFunction
+from rizq.backtest.protocol import MarketView, PerTickerStrategy, SignalFunction, Strategy
 from rizq.backtest.schemas import (
     BacktestConfig,
     BacktestResult,
+    EnterLong,
     EquityPoint,
-    Fill,
-    Order,
-    Signal,
+    ExitLong,
+    PositionView,
+    SetStop,
     Trade,
 )
 
@@ -28,230 +65,341 @@ The DataFrame must have columns: ticker, session_date, open, high, low, close, v
 session_date is expected to be pandas datetime64[ns]. Prices are adjusted for splits.
 """
 
+ENTRY_DAY_FLAG = "entry-day low at or below stop (intraday order unknown)"
+DELISTED_FLAG = "closed at last close after bars stopped"
+
 
 @dataclass
-class _OpenPosition:
+class _Series:
+    """One ticker's bars as arrays, with a cursor at the last row on or before today."""
+
+    df: pd.DataFrame
+    dates: list[date]
+    open: np.ndarray
+    high: np.ndarray
+    low: np.ndarray
+    close: np.ndarray
+    ptr: int = -1
+
+    @classmethod
+    def from_frame(cls, df: pd.DataFrame) -> _Series:
+        df = df.reset_index(drop=True)
+        dates = [pd.Timestamp(ts).date() for ts in df["session_date"]]
+        if dates != sorted(set(dates)):
+            raise ValueError("bars must be sorted by session_date with no duplicate sessions")
+        return cls(
+            df=df,
+            dates=dates,
+            open=df["open"].to_numpy(float),
+            high=df["high"].to_numpy(float),
+            low=df["low"].to_numpy(float),
+            close=df["close"].to_numpy(float),
+        )
+
+    def advance(self, current: date) -> bool:
+        """Move the cursor to `current`. True if the ticker has a bar on `current`."""
+        while self.ptr + 1 < len(self.dates) and self.dates[self.ptr + 1] <= current:
+            self.ptr += 1
+        return self.ptr >= 0 and self.dates[self.ptr] == current
+
+    def through_today(self) -> pd.DataFrame:
+        return self.df.iloc[: self.ptr + 1]
+
+
+@dataclass
+class _Position:
     trade_id: str
     ticker: str
     qty: int
     entry_date: date
     entry_price: float
+    initial_stop: float | None
+    stop: float | None
+    highest_high: float
+    highest_close: float
+    last_close: float
     reasons: list[str]
     flags: list[str] = field(default_factory=list)
+    bars_held: int = 0
+    missing: int = 0
+    pending_exit: ExitLong | None = None
+
+    def view(self) -> PositionView:
+        return PositionView(
+            ticker=self.ticker,
+            qty=self.qty,
+            entry_date=self.entry_date,
+            entry_price=self.entry_price,
+            initial_stop=self.initial_stop,
+            stop=self.stop,
+            highest_high=self.highest_high,
+            highest_close=self.highest_close,
+            last_close=self.last_close,
+            bars_held=self.bars_held,
+        )
 
 
 @dataclass
-class _PendingOrder:
-    order: Order
-    signal: Signal
+class _Order:
+    trade_id: str
+    intent: EnterLong
+    qty: int
+    sessions_left: int
 
 
-def _bar_on(df: pd.DataFrame, session: date) -> pd.Series | None:
-    matches = df[df["session_date"] == pd.Timestamp(session)]
-    if matches.empty:
-        return None
-    return matches.iloc[-1]
+@dataclass(frozen=True)
+class _EntryFill:
+    price: float  # before slippage
+    cap: float | None  # a limit the fill may not exceed, slippage included
+    low_after_fill: bool  # True when the day's low must have printed after the fill
 
 
-def _bars_through(df: pd.DataFrame, session: date) -> pd.DataFrame:
-    return df[df["session_date"] <= pd.Timestamp(session)]
-
-
-def _bar_exists_on(df: pd.DataFrame, session: date) -> bool:
-    return bool((df["session_date"] == pd.Timestamp(session)).any())
-
-
-def _apply_slippage(open_price: float, side: str, slippage_bps: float) -> float:
-    factor = 1.0 + (slippage_bps / 10_000.0) * (1 if side == "buy" else -1)
-    return open_price * factor
-
-
-def _mark_to_market(
-    cash: float,
-    positions: dict[str, _OpenPosition],
-    history: dict[str, pd.DataFrame],
-    current: date,
-) -> float:
-    total = cash
-    for pos in positions.values():
-        bar = _bar_on(history[pos.ticker], current)
-        total += pos.qty * (float(bar["close"]) if bar is not None else pos.entry_price)
-    return total
+def _entry_fill(o: _Order, open_: float, high: float, low: float) -> _EntryFill | None:
+    """How the order fills against today's bar, or None if it does not."""
+    it = o.intent
+    if it.order_type == "market_on_open":
+        return _EntryFill(open_, None, True)
+    trigger = it.trigger_price
+    assert trigger is not None
+    if it.order_type == "stop":
+        cap = it.max_price
+        if open_ >= trigger:
+            if cap is None or open_ <= cap:
+                return _EntryFill(open_, cap, True)
+            # Gapped past the cap: the stop-limit rests at the cap and fills only if
+            # price trades back down through it, after which any lower print follows.
+            return _EntryFill(cap, cap, True) if low < cap else None
+        # Triggered intraday. The low may have come before or after the trigger.
+        return _EntryFill(trigger, cap, False) if high >= trigger else None
+    if open_ <= trigger:
+        return _EntryFill(open_, trigger, True)
+    return _EntryFill(trigger, trigger, True) if low < trigger else None
 
 
 def run_backtest(
-    signal: SignalFunction,
+    signal: SignalFunction | Strategy,
     tickers: list[str],
     sessions: list[date],
     bars_loader: BarsLoader,
     cfg: BacktestConfig,
     signal_name: str | None = None,
 ) -> BacktestResult:
+    """Run `signal` over `sessions`. Accepts a `Strategy` or a per-ticker `SignalFunction`."""
     if not sessions:
         raise ValueError("sessions list is empty")
 
-    name = signal_name or signal.name
+    strategy: Strategy = signal if isinstance(signal, Strategy) else PerTickerStrategy(signal)
+    name = signal_name or strategy.name
     tickers = sorted(tickers)
-    history: dict[str, pd.DataFrame] = {t: bars_loader(t) for t in tickers}
+    series = {t: _Series.from_frame(bars_loader(t)) for t in tickers}
+    slip = cfg.slippage_bps / 10_000.0
 
     cash = cfg.initial_capital
-    positions: dict[str, _OpenPosition] = {}
-    completed_trades: list[Trade] = []
-    pending: list[_PendingOrder] = []
+    positions: dict[str, _Position] = {}
+    orders: list[_Order] = []
+    trades: list[Trade] = []
     equity_curve: list[EquityPoint] = []
-    fills: list[Fill] = []
+    diag: Counter[str] = Counter()
 
-    for current in sessions:
-        # 1. Execute orders queued on the previous session at today's open.
-        for p in pending:
-            df = history[p.signal.ticker]
-            bar = _bar_on(df, current)
-            if bar is None:
-                log.warning(
-                    "order_dropped_no_bar",
-                    ticker=p.signal.ticker,
-                    fill_date=current.isoformat(),
-                    placed_asof=p.order.placed_asof.isoformat(),
-                )
-                continue
-
-            open_price = float(bar["open"])
-            fill_price = _apply_slippage(open_price, p.order.side, cfg.slippage_bps)
-
-            if p.order.side == "buy":
-                cost = fill_price * p.order.qty
-                if cost > cash:
-                    log.info(
-                        "buy_skipped_insufficient_cash",
-                        ticker=p.signal.ticker,
-                        cost=cost,
-                        cash=cash,
-                    )
-                    continue
-                cash -= cost
-                positions[p.signal.ticker] = _OpenPosition(
-                    trade_id=p.order.trade_id,
-                    ticker=p.signal.ticker,
-                    qty=p.order.qty,
-                    entry_date=current,
-                    entry_price=fill_price,
-                    reasons=list(p.signal.reasons),
-                    flags=list(p.signal.flags),
-                )
-                fills.append(
-                    Fill(
-                        fill_id=f"{p.order.order_id}-fill",
-                        order_id=p.order.order_id,
-                        fill_date=current,
-                        fill_price=fill_price,
-                        qty=p.order.qty,
-                    )
-                )
-            else:  # sell
-                pos = positions.pop(p.signal.ticker, None)
-                if pos is None:
-                    log.warning("sell_no_position", ticker=p.signal.ticker)
-                    continue
-                proceeds = fill_price * pos.qty
-                cash += proceeds
-                pnl = (fill_price - pos.entry_price) * pos.qty
-                pnl_pct = (fill_price / pos.entry_price) - 1.0
-                ticker_history = history[pos.ticker]
-                bars_held = int(
-                    (
-                        (ticker_history["session_date"] > pd.Timestamp(pos.entry_date))
-                        & (ticker_history["session_date"] <= pd.Timestamp(current))
-                    ).sum()
-                )
-                completed_trades.append(
-                    Trade(
-                        trade_id=pos.trade_id,
-                        ticker=pos.ticker,
-                        entry_date=pos.entry_date,
-                        exit_date=current,
-                        entry_price=pos.entry_price,
-                        exit_price=fill_price,
-                        qty=pos.qty,
-                        pnl=pnl,
-                        pnl_pct=pnl_pct,
-                        bars_held=bars_held,
-                        exit_reason=p.signal.reasons[0] if p.signal.reasons else "exit_long",
-                        reasons=pos.reasons + p.signal.reasons,
-                        flags=pos.flags + p.signal.flags,
-                    )
-                )
-                fills.append(
-                    Fill(
-                        fill_id=f"{p.order.order_id}-fill",
-                        order_id=p.order.order_id,
-                        fill_date=current,
-                        fill_price=fill_price,
-                        qty=pos.qty,
-                    )
-                )
-        pending = []
-
-        # 2. Compute today's equity once, then evaluate signals as of current's close.
-        current_equity = _mark_to_market(cash, positions, history, current)
-
-        for ticker in tickers:
-            df = history[ticker]
-            if not _bar_exists_on(df, current):
-                continue
-            bars_to_today = _bars_through(df, current)
-            sig = signal(current, bars_to_today)
-            if sig is None:
-                continue
-
-            today_close = float(bars_to_today["close"].iloc[-1])
-
-            if sig.action == "enter_long":
-                if ticker in positions:
-                    continue
-                target_notional = cfg.position_pct * current_equity
-                qty = math.floor(target_notional / today_close)
-                if qty < 1:
-                    log.info(
-                        "enter_skipped_qty_zero",
-                        ticker=ticker,
-                        equity=current_equity,
-                        close=today_close,
-                    )
-                    continue
-                trade_id = f"{ticker}-{current.isoformat()}"
-                order = Order(
-                    order_id=f"{trade_id}-buy",
-                    trade_id=trade_id,
-                    placed_asof=current,
-                    side="buy",
-                    qty=qty,
-                    intended_price=today_close,
-                )
-                pending.append(_PendingOrder(order=order, signal=sig))
-            elif sig.action == "exit_long":
-                pos = positions.get(ticker)
-                if pos is None:
-                    continue
-                order = Order(
-                    order_id=f"{pos.trade_id}-sell",
-                    trade_id=pos.trade_id,
-                    placed_asof=current,
-                    side="sell",
-                    qty=pos.qty,
-                    intended_price=today_close,
-                )
-                pending.append(_PendingOrder(order=order, signal=sig))
-
-        # 3. Mark to market at current's close.
-        equity_curve.append(
-            EquityPoint(
-                date=current,
-                equity=_mark_to_market(cash, positions, history, current),
-                invested=bool(positions),
+    def close_position(
+        pos: _Position, when: date, price: float, reason: str, extra: ExitLong | None = None
+    ) -> None:
+        nonlocal cash
+        del positions[pos.ticker]
+        cash += price * pos.qty
+        risk = pos.entry_price - pos.initial_stop if pos.initial_stop is not None else 0.0
+        trades.append(
+            Trade(
+                trade_id=pos.trade_id,
+                ticker=pos.ticker,
+                entry_date=pos.entry_date,
+                exit_date=when,
+                entry_price=pos.entry_price,
+                exit_price=price,
+                qty=pos.qty,
+                pnl=(price - pos.entry_price) * pos.qty,
+                pnl_pct=(price / pos.entry_price) - 1.0,
+                bars_held=pos.bars_held,
+                initial_stop=pos.initial_stop,
+                r_multiple=(price - pos.entry_price) / risk if risk > 0 else None,
+                exit_reason=reason,
+                reasons=pos.reasons + (extra.reasons if extra else []),
+                flags=pos.flags + (extra.flags if extra else []),
             )
         )
 
-    metrics = _compute_metrics(equity_curve, completed_trades, cfg.initial_capital)
+    for current in sessions:
+        has_bar = {t: s.advance(current) for t, s in series.items()}
+
+        # 1. Exits on positions carried into today.
+        for pos in list(positions.values()):
+            s = series[pos.ticker]
+            if not has_bar[pos.ticker]:
+                pos.missing += 1
+                if pos.missing >= cfg.missing_sessions_to_close:
+                    diag["positions_closed_delisted"] += 1
+                    pos.flags.append(DELISTED_FLAG)
+                    close_position(pos, current, pos.last_close, "delisted")
+                continue
+            pos.missing = 0
+            pos.bars_held += 1
+            open_, low = float(s.open[s.ptr]), float(s.low[s.ptr])
+            if pos.pending_exit is not None:
+                ex = pos.pending_exit
+                reason = ex.reasons[0] if ex.reasons else "exit_long"
+                close_position(pos, current, open_ * (1 - slip), reason, ex)
+            elif pos.stop is not None and open_ <= pos.stop:
+                close_position(pos, current, open_ * (1 - slip), "stop_gap")
+            elif pos.stop is not None and low <= pos.stop:
+                close_position(pos, current, pos.stop * (1 - slip), "stop")
+
+        # 2. Entries from orders placed at earlier closes.
+        still_resting: list[_Order] = []
+        for o in orders:
+            it = o.intent
+            s = series[it.ticker]
+            if it.ticker in positions:
+                continue
+            if not has_bar[it.ticker]:
+                if it.order_type == "market_on_open":
+                    diag["orders_dropped_no_bar"] += 1
+                    log.warning("order_dropped_no_bar", ticker=it.ticker, date=current.isoformat())
+                    continue
+                fill = None
+            else:
+                open_, high, low, close = (
+                    float(a[s.ptr]) for a in (s.open, s.high, s.low, s.close)
+                )
+                fill = _entry_fill(o, open_, high, low)
+
+            if fill is None:
+                o.sessions_left -= 1
+                if o.sessions_left > 0:
+                    still_resting.append(o)
+                else:
+                    diag["orders_expired"] += 1
+                continue
+
+            price = fill.price * (1 + slip)
+            if fill.cap is not None:
+                price = min(price, fill.cap)
+            if it.stop_price is not None and price <= it.stop_price:
+                diag["entries_skipped_at_or_below_stop"] += 1
+                continue
+            cost = price * o.qty
+            if cost > cash:
+                diag["buys_skipped_insufficient_cash"] += 1
+                log.info("buy_skipped_insufficient_cash", ticker=it.ticker, cost=cost, cash=cash)
+                continue
+            cash -= cost
+            pos = _Position(
+                trade_id=o.trade_id,
+                ticker=it.ticker,
+                qty=o.qty,
+                entry_date=current,
+                entry_price=price,
+                initial_stop=it.stop_price,
+                stop=it.stop_price,
+                highest_high=high,
+                highest_close=close,
+                last_close=close,
+                reasons=list(it.reasons),
+                flags=list(it.flags),
+            )
+            positions[it.ticker] = pos
+            if pos.stop is not None and low <= pos.stop:
+                if fill.low_after_fill or close <= pos.stop:
+                    # The low (or the close) is known to come after the fill.
+                    close_position(pos, current, pos.stop * (1 - slip), "stop")
+                else:
+                    diag["entry_day_low_at_or_below_stop"] += 1
+                    pos.flags.append(ENTRY_DAY_FLAG)
+                    if cfg.ambiguous_entry_day_stop == "stop_out":
+                        close_position(pos, current, pos.stop * (1 - slip), "stop")
+        orders = still_resting
+
+        # 3. After the close: mark, then let the strategy see today.
+        for pos in positions.values():
+            if has_bar[pos.ticker]:
+                s = series[pos.ticker]
+                pos.last_close = float(s.close[s.ptr])
+                pos.highest_close = max(pos.highest_close, pos.last_close)
+                pos.highest_high = max(pos.highest_high, float(s.high[s.ptr]))
+        equity = cash + sum(p.qty * p.last_close for p in positions.values())
+        equity_curve.append(EquityPoint(date=current, equity=equity, invested=bool(positions)))
+
+        market = MarketView(
+            asof=current,
+            bars={t: s.through_today() for t, s in series.items() if s.ptr >= 0},
+            traded_today=frozenset(t for t, yes in has_bar.items() if yes),
+        )
+        intents = strategy.on_close(market, {t: p.view() for t, p in positions.items()})
+        resting = {o.intent.ticker for o in orders}
+
+        for intent in intents:
+            if intent.ticker not in series:
+                raise ValueError(f"{name} returned an intent for unknown ticker {intent.ticker!r}")
+            held = positions.get(intent.ticker)
+            if isinstance(intent, SetStop):
+                if held is None:
+                    continue
+                if held.stop is not None and intent.stop_price < held.stop:
+                    diag["stops_not_lowered"] += 1
+                    continue
+                held.stop = intent.stop_price
+            elif isinstance(intent, ExitLong):
+                if held is not None:
+                    held.pending_exit = intent
+            elif isinstance(intent, EnterLong):
+                if held is not None or intent.ticker in resting:
+                    continue
+                if not has_bar[intent.ticker]:
+                    diag["entries_skipped_no_bar_today"] += 1
+                    continue
+                s = series[intent.ticker]
+                # Size on the worst price the order can fill at: the cap of a stop-limit,
+                # else the trigger, else today's close for a market-on-open.
+                ref = intent.max_price or intent.trigger_price or float(s.close[s.ptr])
+                qty = _size(equity, ref, intent.stop_price, cfg)
+                if qty is None:
+                    diag["entries_skipped_bad_stop"] += 1
+                    continue
+                if qty < 1:
+                    diag["entries_skipped_qty_zero"] += 1
+                    log.info("enter_skipped_qty_zero", ticker=intent.ticker, equity=equity, ref=ref)
+                    continue
+                orders.append(
+                    _Order(
+                        trade_id=f"{intent.ticker}-{current.isoformat()}",
+                        intent=intent,
+                        qty=qty,
+                        sessions_left=intent.good_for_sessions,
+                    )
+                )
+                resting.add(intent.ticker)
+
+    # Whatever is still open is reported, marked at its last close, not sold.
+    for pos in positions.values():
+        risk = pos.entry_price - pos.initial_stop if pos.initial_stop is not None else 0.0
+        trades.append(
+            Trade(
+                trade_id=pos.trade_id,
+                ticker=pos.ticker,
+                status="open",
+                entry_date=pos.entry_date,
+                entry_price=pos.entry_price,
+                exit_price=pos.last_close,
+                qty=pos.qty,
+                pnl=(pos.last_close - pos.entry_price) * pos.qty,
+                pnl_pct=(pos.last_close / pos.entry_price) - 1.0,
+                bars_held=pos.bars_held,
+                initial_stop=pos.initial_stop,
+                r_multiple=(pos.last_close - pos.entry_price) / risk if risk > 0 else None,
+                exit_reason=None,
+                reasons=pos.reasons,
+                flags=pos.flags,
+            )
+        )
 
     return BacktestResult(
         signal_name=name,
@@ -260,9 +408,20 @@ def run_backtest(
         tickers=list(tickers),
         config=cfg,
         equity_curve=equity_curve,
-        trades=completed_trades,
-        metrics=metrics,
+        trades=trades,
+        metrics=_compute_metrics(equity_curve, trades, cfg.initial_capital),
+        diagnostics=dict(sorted(diag.items())),
     )
+
+
+def _size(equity: float, ref: float, stop: float | None, cfg: BacktestConfig) -> int | None:
+    """Shares to buy at reference price `ref`. None when the stop is not below `ref`."""
+    if stop is not None and stop >= ref:
+        return None
+    qty = cfg.position_pct * equity / ref
+    if cfg.risk_per_trade_pct is not None and stop is not None:
+        qty = min(qty, cfg.risk_per_trade_pct * equity / (ref - stop))
+    return math.floor(qty)
 
 
 def _compute_metrics(
@@ -305,7 +464,9 @@ def _compute_metrics(
         if dd < max_dd:
             max_dd = dd
 
-    closed = [t for t in trades if t.pnl is not None]
+    closed = [t for t in trades if t.status == "closed"]
+    still_open = [t for t in trades if t.status == "open"]
+    r_multiples = [t.r_multiple for t in closed if t.r_multiple is not None]
     wins = [t for t in closed if (t.pnl or 0) > 0]
     losses = [t for t in closed if (t.pnl or 0) <= 0]
     hit_rate = len(wins) / len(closed) if closed else 0.0
@@ -325,6 +486,9 @@ def _compute_metrics(
         "avg_win": avg_win,
         "avg_loss": avg_loss,
         "expectancy_pct": expectancy,
+        "expectancy_r": sum(r_multiples) / len(r_multiples) if r_multiples else 0.0,
+        "num_open_trades": float(len(still_open)),
+        "open_pnl": sum(t.pnl or 0 for t in still_open),
         "final_equity": final_equity,
     }
 

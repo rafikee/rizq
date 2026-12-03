@@ -159,7 +159,10 @@ def test_no_double_enter_while_holding() -> None:
         cfg=_default_cfg(),
     )
 
-    assert result.trades == []
+    # One position, entered once, still open at the end and reported as such.
+    assert [t.status for t in result.trades] == ["open"]
+    assert result.trades[0].entry_date == sessions[1]
+    assert result.metrics["num_trades"] == 0
     expected_equity = (100_000.0 - 100 * 110.11) + 100 * 120.0
     assert result.equity_curve[-1].equity == pytest.approx(expected_equity)
 
