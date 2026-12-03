@@ -33,6 +33,8 @@ Known limits, all deliberate, none fixed yet:
 
 Keys: `.env` uses the Alpaca paper pair and Databento key from `~/.config/trade-researcher/env` (switched 2026-12-02; the previous `.env` is at `~/.config/rizq/env.pre-20261202`). Config load refuses an Alpaca key that does not start with `PK`.
 
+Production: the Coolify app is `rizq` (UUID `kmfkambspot3ger3qfrzc27u`), serving `/health` and `/alpaca/health` only. It has no barada.dev hostname and does not answer from outside the Pi. Its Alpaca env vars were updated to the same paper pair on 2026-12-02; check it with `docker exec` on `baradapi`.
+
 ---
 
 ## Hard rules — these are not negotiable
